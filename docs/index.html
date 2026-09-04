@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fit Primitives — Fusion 360 add-in</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --panel: #f6f7f9;
+    --ink: #16191d;
+    --muted: #5c6570;
+    --line: #dfe3e8;
+    --accent: #2c7aa8;
+    --ok: #1f7a4d;
+    --warn: #a8562c;
+    --paint: #d97a06;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  :root:not([data-theme="light"]) { color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #14171a; --panel: #1c2024; --ink: #e7eaee; --muted: #9aa4ae;
+      --line: #2c3238; --accent: #63b3dd; --ok: #5cc08c; --warn: #d99b6c;
+      --paint: #ff8a00;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #14171a; --panel: #1c2024; --ink: #e7eaee; --muted: #9aa4ae;
+    --line: #2c3238; --accent: #63b3dd; --ok: #5cc08c; --warn: #d99b6c;
+    --paint: #ff8a00;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 48px 24px 80px; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 28px; margin-bottom: 36px; }
+  h1 { font-size: 34px; line-height: 1.2; margin: 0 0 10px; letter-spacing: -0.02em; }
+  h2 { font-size: 21px; margin: 44px 0 14px; letter-spacing: -0.01em; }
+  h3 { font-size: 16px; margin: 26px 0 8px; }
+  p { margin: 0 0 14px; }
+  .lede { font-size: 18px; color: var(--muted); margin-bottom: 18px; }
+  a { color: var(--accent); }
+  code { font-family: var(--mono); font-size: 0.9em; background: var(--panel);
+         padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+        padding: 14px 16px; overflow-x: auto; font-family: var(--mono);
+        font-size: 13px; line-height: 1.5; }
+  .tablewrap { overflow-x: auto; margin: 16px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 14px 9px 0; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: 12px;
+       text-transform: uppercase; letter-spacing: 0.05em; }
+  td.num { font-family: var(--mono); white-space: nowrap; }
+  .bad { color: var(--warn); font-weight: 600; }
+  .good { color: var(--ok); font-weight: 600; }
+  ul { margin: 0 0 14px; padding-left: 22px; }
+  li { margin-bottom: 6px; }
+  .note { border-left: 3px solid var(--accent); padding: 2px 0 2px 16px;
+          color: var(--muted); margin: 18px 0; }
+  kbd { font-family: var(--mono); font-size: 0.85em; border: 1px solid var(--line);
+        border-bottom-width: 2px; border-radius: 4px; padding: 1px 5px;
+        background: var(--panel); }
+  figure { margin: 22px 0; }
+  figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; }
+  svg { max-width: 100%; height: auto; display: block; }
+  footer { margin-top: 56px; padding-top: 22px; border-top: 1px solid var(--line);
+           color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>Fit Primitives</h1>
+  <p class="lede">A Fusion 360 add-in that fits a cylinder or a plane to a patch of
+  surface you paint with a brush — the 3-matic <em>Mark</em> + <em>Fit</em> workflow,
+  in Fusion.</p>
+  <p>Fusion can already tell you the radius of a face it knows is a cylinder. This is
+  for the other case: a scan, an STL, a mesh from segmentation, a face that is only
+  <em>roughly</em> cylindrical, or a region spanning several faces. You paint the part
+  of the surface you mean, and it reports the best-fit primitive <strong>and how far
+  the real surface deviates from it</strong>.</p>
+</header>
+
+<h2>The brush marks a region, not triangles</h2>
+<p>This is the distinction the whole tool turns on. Fusion's display mesh for a plain
+BRep cylinder has side facets spanning the <em>entire height</em> of the part, so a
+tool that marks whole triangles takes a 5&nbsp;mm dab and marks 40&nbsp;mm of
+surface — then fits to geometry you never painted.</p>
+
+<figure>
+<svg viewBox="0 0 720 240" role="img" aria-label="Marking whole triangles marks the full height of a facet; marking the region marks only the brush footprint.">
+  <g font-family="-apple-system, Segoe UI, sans-serif" font-size="13">
+    <text x="0" y="16" fill="currentColor" font-weight="600">marking triangles</text>
+    <text x="400" y="16" fill="currentColor" font-weight="600">marking the region</text>
+
+    <!-- left: whole facet marked -->
+    <rect x="40" y="34" width="46" height="170" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.5"/>
+    <rect x="86" y="34" width="46" height="170" fill="var(--paint)" opacity="0.85"/>
+    <rect x="132" y="34" width="46" height="170" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.5"/>
+    <circle cx="109" cy="119" r="21" fill="none" stroke="currentColor" stroke-width="2"/>
+    <text x="196" y="112" fill="currentColor" font-size="12">brush is 5 mm</text>
+    <text x="196" y="130" fill="currentColor" font-size="12" class="bad">40 mm gets marked</text>
+
+    <!-- right: only the footprint marked -->
+    <rect x="440" y="34" width="46" height="170" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.5"/>
+    <rect x="486" y="34" width="46" height="170" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.5"/>
+    <rect x="532" y="34" width="46" height="170" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.5"/>
+    <g fill="var(--paint)" opacity="0.9">
+      <rect x="491" y="103" width="10" height="10"/><rect x="502" y="103" width="10" height="10"/>
+      <rect x="513" y="103" width="10" height="10"/><rect x="480" y="114" width="10" height="10"/>
+      <rect x="491" y="114" width="10" height="10"/><rect x="502" y="114" width="10" height="10"/>
+      <rect x="513" y="114" width="10" height="10"/><rect x="524" y="114" width="10" height="10"/>
+      <rect x="491" y="125" width="10" height="10"/><rect x="502" y="125" width="10" height="10"/>
+      <rect x="513" y="125" width="10" height="10"/>
+    </g>
+    <circle cx="509" cy="119" r="21" fill="none" stroke="currentColor" stroke-width="2"/>
+    <text x="596" y="112" fill="currentColor" font-size="12">brush is 5 mm</text>
+    <text x="596" y="130" fill="currentColor" font-size="12" class="good">5 mm gets marked</text>
+  </g>
+</svg>
+<figcaption>Each triangle carries a lattice of sample points in its own plane; a dab
+marks the points the brush sphere actually covers. Measured: a 4&nbsp;mm brush puts
+its furthest mark 2.003&nbsp;mm from the centre and spans 3.34&nbsp;mm of a 40&nbsp;mm
+facet.</figcaption>
+</figure>
+
+<h2>Painting</h2>
+<div class="tablewrap">
+<table>
+  <tbody>
+    <tr><td>drag left mouse</td><td>paint</td></tr>
+    <tr><td>hold <kbd>Shift</kbd></td><td>flip <em>paint through</em> while held</td></tr>
+    <tr><td>hold <kbd>Ctrl</kbd></td><td>erase</td></tr>
+    <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>shrink and grow the brush</td></tr>
+  </tbody>
+</table>
+</div>
+<p>Brush diameter is in millimetres of model, not pixels, so it means the same thing
+at any zoom. <strong>Paint through</strong> off, a dab marks only the surface facing
+you — a triangle is taken only if its normal opposes the ray, which is what keeps the
+brush off the far wall of a tube. On, the dab is a plain sphere and goes straight
+through.</p>
+
+<h2>What it reports</h2>
+<p>Live, as you paint: for a cylinder the diameter, axis, a point on it, the painted
+length and how much of the circumference you covered; for a plane the normal and the
+patch size. For both, the <strong>rms and worst deviation</strong> of the painted
+surface from the fitted primitive — the number that says whether the thing you
+painted really is a cylinder.</p>
+<p>Paint less than 45&deg; around a cylinder and it says so. A narrow strip fits
+happily and reports a confident radius that the data barely constrains: measured, a
+12&deg; arc reported 10.40&nbsp;mm where the truth was 12.34.</p>
+
+<h3>Changing the diameter</h3>
+<p>The cylinder diameter field is refilled with the fitted value after every stroke.
+Type over it to build a nominal size, and the report tells you what rounding costs:</p>
+<pre>Diameter 24.6420 mm (radius 12.3210)
+Creating at 24.0000 mm - against that size the painted surface is rms 0.3210, worst 0.3403 mm</pre>
+
+<h2>Two things the fit gets right that are easy to get wrong</h2>
+
+<h3>The axis seed is the uncentred normal moment</h3>
+<p>Every normal of a cylinder is perpendicular to its axis, so with
+<code>M = &Sigma; w&thinsp;n&thinsp;n&#7488;</code> the axis is <code>M</code>'s
+smallest eigenvector. The <em>centred</em> covariance of the normals looks
+equivalent, and on perfect data it is — both are exact. The difference is the
+eigenvalue gap protecting the axis, and it is large:</p>
+
+<div class="tablewrap">
+<table>
+  <thead><tr><th>seed</th><th>gap for a patch sweeping <em>s</em> radians</th>
+             <th>25&deg; strip, 0.6&deg; normal noise</th></tr></thead>
+  <tbody>
+    <tr><td>uncentred</td><td class="num">s&sup2; / 12</td>
+        <td class="good">0.12&deg; from the true axis</td></tr>
+    <tr><td>centred</td><td class="num">s&#8308; / 720</td>
+        <td class="bad">81.7&deg; from the true axis</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>That noise level is less than any real tessellation carries. At 10&deg; of sweep
+the centred seed returns a random answer, confidently. The tests measure the gap
+ratio and confirm the predicted 315&times;.</p>
+
+<h3>The fit uses surface points, not triangle centroids</h3>
+<p>Centroids of a tessellated cylinder sit <em>inside</em> the true surface, so
+fitting them under-reports the radius by <code>r(1 &minus; cos(&theta;/2))</code> per
+facet — 0.12&nbsp;mm on a 20-facet 10&nbsp;mm cylinder, measured.</p>
+<p class="note">On a <strong>mesh body</strong> the samples are exactly on the surface,
+because the triangles <em>are</em> the surface — no approximation at all, which is the
+case that matters for scan work. On a <strong>BRep body</strong> they lie on the
+display tessellation, so a radius reads about 0.15% small; that shows up honestly in
+the reported deviation.</p>
+
+<h2>Keeping a drag smooth</h2>
+<p>A brush has to keep up with the mouse. Three costs stood in the way, all measured
+by replaying a 200-dab drag through the exact path the mouse takes:</p>
+
+<div class="tablewrap">
+<table>
+  <thead><tr><th>per mouse event</th><th>before</th><th>after</th></tr></thead>
+  <tbody>
+    <tr><td>paint (ray, hit, sampling)</td><td class="num">1.0 ms</td><td class="num">1.0 ms</td></tr>
+    <tr><td>drawing the painted quads</td><td class="num">5.3 ms</td><td class="num">0.25 ms</td></tr>
+    <tr><td>brush ring</td><td class="num">4.9 ms</td><td class="num">0.14 ms</td></tr>
+    <tr><td><strong>total</strong></td><td class="num bad">13.1 ms</td><td class="num good">1.84 ms</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The geometry was never the problem. <code>viewport.refresh()</code> costs
+<strong>3.5 ms</strong> against <strong>0.16 ms</strong> for a transform write, and
+creating any custom graphics entity costs <strong>~5 ms regardless of size</strong>.
+So the ring is built once and moved by a matrix, quads are batched, nothing forces a
+redraw per event, and the fit runs once when the button lifts instead of on every dab.</p>
+
+<h2>What it creates</h2>
+<p>A construction axis or plane, a body, both, or nothing. The two commands default
+differently and remember separately: <em>Fit Cylinder</em> makes the axis and a
+translucent cylinder, because one sitting on the surface it came from is how you
+judge the fit at a glance; <em>Fit Plane</em> makes the plane only, because a surface
+patch just buries it.</p>
+<p>Everything is named <code>Fit_Cylinder_&lt;body&gt;</code> or
+<code>Fit_Plane_&lt;body&gt;</code> after the body it was fitted to, and created
+bodies are excluded from painting — a fitted cylinder encloses its own source, so
+otherwise the next stroke lands on the tool's own output.</p>
+<p class="note"><strong>Asking for construction geometry creates construction geometry
+and nothing else.</strong> The API reference calls <code>setByPlane</code> and
+<code>setByLine</code> direct-modelling only, and they do fail in a parametric design
+— but they are accepted <em>inside a <code>BaseFeature</code> edit</em>, which is a
+direct-modelling context. Measured, not assumed. So no helper body is ever created.</p>
+
+<h2>Install</h2>
+<pre>git clone &lt;this repo&gt;
+powershell -File install.ps1</pre>
+<p>Then in Fusion: <strong>Utilities → ADD-INS → Scripts and Add-Ins → Add-Ins →
+Fit Primitives → Run</strong>. Two buttons appear in <strong>Inspect</strong>. No
+dependencies — it runs on Fusion's bundled Python, stdlib only.</p>
+
+<h2>Testing</h2>
+<p>The geometry is pure stdlib with no <code>adsk</code> import, so it is proved
+outside Fusion: <code>py -3.10 tests/test_fit.py</code>, <strong>57 checks</strong>
+against synthetic patches with a known answer. Fusion has no headless mode, so the
+rest is proved <em>inside</em> a running Fusion through a folder-watching dev bridge:
+<code>py -3.10 tools/livetest.py</code> builds a scratch document of known geometry,
+aims the camera, paints through the real unproject → ray → hit → brush path and
+checks the fitted numbers against the truth — <strong>39 checks</strong>.</p>
+
+<footer>
+  <p>Source and the full write-up:
+  <a href="../README.md">README</a> ·
+  <a href="FUSION-API-NOTES.md">what the Fusion API actually does</a>.</p>
+  <p>MIT licensed.</p>
+</footer>
+
+</div>
+</body>
+</html>

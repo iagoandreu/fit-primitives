@@ -1,0 +1,13 @@
+{
+    "autodeskProduct": "Fusion",
+    "type": "addin",
+    "id": "09108733-1ccc-4d9a-ad01-3ee6d8a7570a",
+    "author": "Iago Andreu",
+    "description": {
+        "": "Fit a cylinder or a plane to a patch of surface you paint with a brush."
+    },
+    "version": "1.0.0",
+    "runOnStartup": true,
+    "supportedOS": "windows|mac",
+    "editEnabled": true
+}

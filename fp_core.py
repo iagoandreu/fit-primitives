@@ -1,0 +1,2818 @@
+"""Fit Cylinder / Fit Plane with a paint brush - all the working code.
+
+Re-imported on every command event and every dev job, so editing this file takes
+effect on the next click. Only FitPrimitives.py needs a Stop/Run.
+
+BECAUSE OF THAT RELOAD, NOTHING MAY LIVE IN A MODULE GLOBAL BETWEEN EVENTS.
+    importlib.reload re-executes this file into the SAME module dict, so functions
+    called by a stale handler still resolve to the new code - but any value assigned
+    at module level is reset. Per-invocation state therefore lives in the _fp_state
+    module (see state()), which is never reloaded. Dropdown choices are read back by
+    item LABEL, never by a remembered index.
+
+HOW PAINTING IS TESTED
+    Every stroke goes through paint_at(viewport_point, modifiers) and nothing else.
+    The mouse handlers are three-line wrappers around it, and the dev bridge calls
+    the very same function. So the ray, the brush, the through/surface rule, the fit
+    and the output can all be proved from outside Fusion, and the only thing left
+    needing a human is whether Fusion delivers the mouse events at all.
+
+UNITS
+    Fusion internal is CENTIMETRES everywhere - Point3D, Vector3D, and the .value of
+    a ValueCommandInput even when its unitType is 'mm'. The dialog talks millimetres.
+    Conversion happens at the dialog edge only: CM = 10.0, MM = 0.1.
+"""
+
+import adsk.core
+import adsk.fusion
+
+import importlib
+import json
+import math
+import os
+import sys
+import time
+import traceback
+import types
+
+ADDIN_DIR = os.path.dirname(os.path.realpath(__file__))
+if ADDIN_DIR not in sys.path:
+    sys.path.insert(0, ADDIN_DIR)
+import fp_fit
+importlib.reload(fp_fit)                    # the math hot-reloads too
+
+CM = 10.0                                   # cm -> mm
+MM = 0.1                                    # mm -> cm
+
+CMD_CYL = 'FitPrimitives_Cylinder'
+CMD_PLANE = 'FitPrimitives_Plane'
+CMD_NAMES = {CMD_CYL: 'Fit Cylinder', CMD_PLANE: 'Fit Plane'}
+KIND = {CMD_CYL: 'cylinder', CMD_PLANE: 'plane'}
+
+RES_DIR = os.path.join(ADDIN_DIR, 'resources', 'FitPrimitives')
+SETTINGS_PATH = os.path.join(ADDIN_DIR, 'last_fit.json')
+LOG_PATH = os.path.join(ADDIN_DIR, 'FitPrimitives.log')
+
+SCOPE_ONE = 'The body I paint first'
+SCOPE_ALL = 'All visible bodies'
+SCOPES = [SCOPE_ONE, SCOPE_ALL]
+
+OUT_CONSTRUCTION = 'Construction geometry'
+OUT_BODY = 'A body'
+OUT_BOTH = 'Both'
+OUT_NONE = 'Nothing, just measure'
+OUTPUTS = [OUT_CONSTRUCTION, OUT_BODY, OUT_BOTH, OUT_NONE]
+
+DEFAULTS = {
+    'scope': SCOPE_ONE,
+    'diameter': 5.0,            # mm, brush
+    'through': False,
+    'output': OUT_CONSTRUCTION,
+    'keep_paint': False,
+}
+
+# What each command creates unless told otherwise, and it differs on purpose.
+# A fitted cylinder is worth seeing - a translucent one sitting on the surface it was
+# fitted to is how you tell at a glance whether the fit is any good. A fitted plane is
+# not: the surface patch just buries the construction plane you actually wanted.
+OUTPUT_DEFAULTS = {'cylinder': OUT_BOTH, 'plane': OUT_CONSTRUCTION}
+
+BODY_OPACITY = 0.5
+
+PANEL_GROUPS = [
+    ['InspectPanel', 'SolidInspectPanel'],
+    ['ParaMeshModifyPanel', 'ParaMeshExportPanel'],
+    ['SolidCreatePanel', 'MakePanel'],
+]
+
+PAINT_COLOUR = (255, 138, 0)
+ERASE_COLOUR = (120, 120, 120)
+FIT_COLOUR = (60, 200, 120)
+BRUSH_COLOUR = (255, 255, 255)
+
+
+def log(msg):
+    try:
+        with open(LOG_PATH, 'a', encoding='utf-8') as fh:
+            fh.write('%s\n' % msg)
+    except Exception:
+        pass
+
+
+def short_error(tb):
+    return tb.strip().splitlines()[-1]
+
+
+# --------------------------------------------------------------------------- #
+# state that must survive the hot reload
+# --------------------------------------------------------------------------- #
+
+def state():
+    """The one place per-invocation state is allowed to live."""
+    st = sys.modules.get('_fp_state')
+    if st is None:
+        st = types.ModuleType('_fp_state')
+        st.session = None
+        st.handlers = []
+        st.mouse_seen = {}
+        sys.modules['_fp_state'] = st
+    return st
+
+
+def new_session(app, kind):
+    st = state()
+    clear_graphics(app)
+    st.session = {
+        'kind': kind,
+        'targets': {},          # key -> mesh dict
+        'samples': {},          # key -> set of (triangle, bucket, i, j) marks
+        'frames': {},           # key -> {triangle: cached 2D lattice frame}
+        'locked': None,         # body key, once scope is "first body"
+        'grids': {},            # (key, cell_exp) -> grid
+        'fit': None,
+        'fit_error': None,
+        'ray_mode': None,       # 'perspective' or 'orthographic', decided by test
+        'stroke': False,        # left button latched down: we are mid-drag
+        'erasing': False,       # ctrl was held when the stroke started
+        'dabs': 0,
+        'last_dab': None,
+    }
+    st.mouse_seen = {'down': 0, 'drag': 0, 'move': 0, 'up': 0, 'key': 0}
+    return st.session
+
+
+def session():
+    return state().session
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+
+def load_settings(kind='cylinder'):
+    s = dict(DEFAULTS)
+    s['output'] = OUTPUT_DEFAULTS.get(kind, OUT_CONSTRUCTION)
+    try:
+        with open(SETTINGS_PATH, encoding='utf-8') as fh:
+            saved = json.load(fh)
+    except Exception:
+        return s
+    if not isinstance(saved, dict):
+        return s
+    for k, v in saved.items():
+        if k not in DEFAULTS or k == 'output':
+            continue            # 'output' is remembered per command, below
+        if k == 'scope' and v not in SCOPES:
+            continue            # a label from an older build; keep the default
+        s[k] = v
+    chosen = saved.get('output_%s' % kind)
+    if chosen in OUTPUTS:
+        s['output'] = chosen
+    return s
+
+
+def save_settings(opts, kind='cylinder'):
+    data = {}
+    try:
+        with open(SETTINGS_PATH, encoding='utf-8') as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    data.update(opts)
+    data.pop('output', None)
+    data['output_%s' % kind] = opts.get('output', OUT_CONSTRUCTION)
+    try:
+        with open(SETTINGS_PATH, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, indent=2)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# gathering the surface to paint on
+# --------------------------------------------------------------------------- #
+
+def body_key(body):
+    """Stable identity for a body, proxy included."""
+    try:
+        return body.entityToken
+    except Exception:
+        return '%s|%s' % (body.name, id(body))
+
+
+def visible_bodies(app):
+    """Every visible solid, surface and mesh body, as assembly-context proxies.
+
+    Proxies matter: a body inside an occurrence reports its mesh in the component's
+    own coordinates unless it is reached through the occurrence, and the ray is in
+    assembly coordinates. Mixing the two silently paints the wrong place.
+    """
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    if not design:
+        return []
+    out = []
+    root = design.rootComponent
+
+    def take(collection):
+        for b in collection:
+            try:
+                if not b.isVisible:
+                    continue
+                if b.attributes.itemByName(ATTR_GROUP, 'generated'):
+                    continue            # geometry this tool made: not a paint target
+                out.append(b)
+            except Exception:
+                pass
+
+    take(root.bRepBodies)
+    take(root.meshBodies)
+    for occ in root.allOccurrences:
+        if not occ.isVisible:
+            continue
+        take(occ.bRepBodies)
+        take(occ.meshBodies)
+    return out
+
+
+def triangle_mesh(body):
+    """The display mesh of any body, mesh or BRep. None if it has none."""
+    try:
+        if isinstance(body, adsk.fusion.MeshBody) or body.objectType == adsk.fusion.MeshBody.classType():
+            return body.displayMesh
+    except Exception:
+        pass
+    try:
+        meshes = body.meshManager.displayMeshes
+        if meshes and meshes.count:
+            return meshes.bestMesh
+    except Exception:
+        pass
+    return None
+
+
+def build_mesh(body):
+    """Flatten a body into the arrays the brush works on. Centimetres throughout."""
+    tm = triangle_mesh(body)
+    if tm is None or tm.triangleCount == 0:
+        return None
+    coords = tm.nodeCoordinatesAsDouble
+    idx = tm.nodeIndices
+    n_tri = len(idx) // 3
+    cent = [0.0] * (n_tri * 3)
+    norm = [0.0] * (n_tri * 3)
+    area = [0.0] * n_tri
+    for t in range(n_tri):
+        a = idx[3 * t] * 3
+        b = idx[3 * t + 1] * 3
+        c = idx[3 * t + 2] * 3
+        ax, ay, az = coords[a], coords[a + 1], coords[a + 2]
+        bx, by, bz = coords[b], coords[b + 1], coords[b + 2]
+        cx, cy, cz = coords[c], coords[c + 1], coords[c + 2]
+        cent[3 * t] = (ax + bx + cx) / 3.0
+        cent[3 * t + 1] = (ay + by + cy) / 3.0
+        cent[3 * t + 2] = (az + bz + cz) / 3.0
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+        area[t] = 0.5 * ln
+        if ln > 1e-300:
+            norm[3 * t] = nx / ln
+            norm[3 * t + 1] = ny / ln
+            norm[3 * t + 2] = nz / ln
+    return {'body': body, 'name': body.name, 'coords': coords, 'idx': idx,
+            'n_tri': n_tri, 'centroids': cent, 'normals': norm, 'areas': area,
+            'is_mesh': _is_mesh_body(body)}
+
+
+def _is_mesh_body(body):
+    try:
+        return body.objectType == adsk.fusion.MeshBody.classType()
+    except Exception:
+        return False
+
+
+def ensure_targets(app, s, only_body=None):
+    """Build (and cache) the meshes we are allowed to paint on.
+
+    The cache is dropped when the active document changes. Without that, bodies from
+    a document that is no longer open stay in the target table and the brush can
+    paint onto geometry that is not on screen.
+    """
+    try:
+        doc = app.activeDocument.name
+    except Exception:
+        doc = None
+    if s.get('doc') != doc:
+        s['doc'] = doc
+        s['targets'] = {}
+        s['grids'] = {}
+        s['samples'] = {}
+        s['frames'] = {}
+        s['locked'] = None
+    for b in visible_bodies(app):
+        k = body_key(b)
+        if only_body is not None and k != only_body:
+            continue
+        if k in s['targets']:
+            continue
+        m = build_mesh(b)
+        if m:
+            s['targets'][k] = m
+    return s['targets']
+
+
+# --------------------------------------------------------------------------- #
+# uniform grid, cell sized to the brush
+# --------------------------------------------------------------------------- #
+
+def cell_exponent(radius_cm):
+    """Bucket the cell size by powers of two so the grid is reused across small
+    brush changes instead of being rebuilt on every drag of the slider."""
+    return int(math.floor(math.log(max(radius_cm, 1e-6), 2.0)))
+
+
+MAX_CELLS_PER_TRIANGLE = 64
+
+# The brush marks AREA, not triangles. Each triangle carries a lattice of sample
+# points in its own plane, and a dab marks the lattice points the brush disc
+# actually covers. Marking whole triangles instead is what a first version does and
+# it is wrong in both directions: the display mesh of a plain BRep cylinder has side
+# facets spanning the full height, so a 5 mm brush would mark 40 mm of surface and
+# the fit would be built from geometry the user never painted.
+SAMPLES_ACROSS_RADIUS = 4.0
+
+
+def grid_for(s, key, radius_cm):
+    """Grid with cells about one brush radius across.
+
+    Sizing the cell to the brush is what keeps a dab O(triangles painted) instead of
+    O(triangles in the body): a sphere of radius r touches at most 27 cells.
+
+    A triangle is registered in EVERY cell its bounding box covers, not just the
+    cells of its centroid and corners. That matters more than it sounds: the display
+    mesh of a plain BRep cylinder has side facets spanning the whole height, so a
+    3 mm brush placed in the middle of a 40 mm facet is nowhere near the centroid or
+    any vertex, and a corner-based grid finds nothing at all. Triangles too large to
+    register that way - a single facet covering a whole flat face - go in a separate
+    list that every query checks, which keeps the memory bounded.
+    """
+    exp = cell_exponent(radius_cm)
+    gkey = (key, exp)
+    cached = s['grids'].get(gkey)
+    if cached is not None:
+        return cached
+    cell = 2.0 ** exp
+    mesh = s['targets'][key]
+    inv = 1.0 / cell
+    cells = {}
+    big = []
+    coords, idx = mesh['coords'], mesh['idx']
+    for t in range(mesh['n_tri']):
+        ax, ay, az = _node(coords, idx, t, 0)
+        bx, by, bz = _node(coords, idx, t, 1)
+        cx, cy, cz = _node(coords, idx, t, 2)
+        i0 = int(math.floor(min(ax, bx, cx) * inv))
+        i1 = int(math.floor(max(ax, bx, cx) * inv))
+        j0 = int(math.floor(min(ay, by, cy) * inv))
+        j1 = int(math.floor(max(ay, by, cy) * inv))
+        k0 = int(math.floor(min(az, bz, cz) * inv))
+        k1 = int(math.floor(max(az, bz, cz) * inv))
+        if (i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1) > MAX_CELLS_PER_TRIANGLE:
+            big.append(t)
+            continue
+        for i in range(i0, i1 + 1):
+            for j in range(j0, j1 + 1):
+                for k in range(k0, k1 + 1):
+                    bucket = cells.get((i, j, k))
+                    if bucket is None:
+                        cells[(i, j, k)] = [t]
+                    else:
+                        bucket.append(t)
+    grid = {'cells': cells, 'big': big, 'cell': cell}
+    s['grids'][gkey] = grid
+    return grid
+
+
+def _pt_tri_dist2(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz):
+    """Squared distance from a point to a TRIANGLE, not to its centroid.
+
+    Ericson's closest-point-on-triangle, inlined as scalars because this runs once
+    per candidate triangle per dab.
+    """
+    abx, aby, abz = bx - ax, by - ay, bz - az
+    acx, acy, acz = cx - ax, cy - ay, cz - az
+    apx, apy, apz = px - ax, py - ay, pz - az
+    d1 = abx * apx + aby * apy + abz * apz
+    d2 = acx * apx + acy * apy + acz * apz
+    if d1 <= 0.0 and d2 <= 0.0:
+        return apx * apx + apy * apy + apz * apz
+    bpx, bpy, bpz = px - bx, py - by, pz - bz
+    d3 = abx * bpx + aby * bpy + abz * bpz
+    d4 = acx * bpx + acy * bpy + acz * bpz
+    if d3 >= 0.0 and d4 <= d3:
+        return bpx * bpx + bpy * bpy + bpz * bpz
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        v = d1 / (d1 - d3) if (d1 - d3) else 0.0
+        qx, qy, qz = apx - v * abx, apy - v * aby, apz - v * abz
+        return qx * qx + qy * qy + qz * qz
+    cpx, cpy, cpz = px - cx, py - cy, pz - cz
+    d5 = abx * cpx + aby * cpy + abz * cpz
+    d6 = acx * cpx + acy * cpy + acz * cpz
+    if d6 >= 0.0 and d5 <= d6:
+        return cpx * cpx + cpy * cpy + cpz * cpz
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        w = d2 / (d2 - d6) if (d2 - d6) else 0.0
+        qx, qy, qz = apx - w * acx, apy - w * acy, apz - w * acz
+        return qx * qx + qy * qy + qz * qz
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        den = (d4 - d3) + (d5 - d6)
+        w = (d4 - d3) / den if den else 0.0
+        qx, qy, qz = bpx - w * (cx - bx), bpy - w * (cy - by), bpz - w * (cz - bz)
+        return qx * qx + qy * qy + qz * qz
+    den = va + vb + vc
+    if den <= 0.0:
+        return apx * apx + apy * apy + apz * apz
+    inv = 1.0 / den
+    v, w = vb * inv, vc * inv
+    qx = apx - v * abx - w * acx
+    qy = apy - v * aby - w * acy
+    qz = apz - v * abz - w * acz
+    return qx * qx + qy * qy + qz * qz
+
+
+def _node(coords, idx, t, corner):
+    n = idx[3 * t + corner] * 3
+    return coords[n], coords[n + 1], coords[n + 2]
+
+
+def triangles_near(s, key, point, radius_cm):
+    """Triangles the brush sphere actually touches, by true point-triangle distance.
+
+    Testing the centroid instead is much cheaper and quietly wrong whenever a
+    triangle is bigger than the brush: the brush lands in the middle of a facet and
+    selects nothing. The centroid test is kept only as an early accept.
+    """
+    grid = grid_for(s, key, radius_cm)
+    cells, cell = grid['cells'], grid['cell']
+    mesh = s['targets'][key]
+    cent, coords, idx = mesh['centroids'], mesh['coords'], mesh['idx']
+    inv = 1.0 / cell
+    px, py, pz = point
+    r2 = radius_cm * radius_cm
+    i0, i1 = int(math.floor((px - radius_cm) * inv)), int(math.floor((px + radius_cm) * inv))
+    j0, j1 = int(math.floor((py - radius_cm) * inv)), int(math.floor((py + radius_cm) * inv))
+    k0, k1 = int(math.floor((pz - radius_cm) * inv)), int(math.floor((pz + radius_cm) * inv))
+
+    candidates = set(grid['big'])
+    for i in range(i0, i1 + 1):
+        for j in range(j0, j1 + 1):
+            for k in range(k0, k1 + 1):
+                bucket = cells.get((i, j, k))
+                if bucket:
+                    candidates.update(bucket)
+
+    found = set()
+    for t in candidates:
+        dx = cent[3 * t] - px
+        dy = cent[3 * t + 1] - py
+        dz = cent[3 * t + 2] - pz
+        if dx * dx + dy * dy + dz * dz <= r2:
+            found.add(t)
+            continue
+        a = idx[3 * t] * 3
+        b = idx[3 * t + 1] * 3
+        c = idx[3 * t + 2] * 3
+        if _pt_tri_dist2(px, py, pz,
+                         coords[a], coords[a + 1], coords[a + 2],
+                         coords[b], coords[b + 1], coords[b + 2],
+                         coords[c], coords[c + 1], coords[c + 2]) <= r2:
+            found.add(t)
+    return found
+
+
+# --------------------------------------------------------------------------- #
+# the sample lattice - how a brush marks area rather than triangles
+# --------------------------------------------------------------------------- #
+
+def tri_frame(s, key, t):
+    """Cached 2D frame of one triangle: its lattice origin, in-plane axes, and its
+    three corners expressed in that frame.
+
+    THE ORIGIN IS THE CENTROID, not a vertex. That guarantees lattice point (0, 0)
+    always lies inside the triangle, so a triangle covered by the brush can never
+    fall between lattice points and get nothing. Anchored at a vertex, a facet
+    narrower than the pitch is skipped entirely - measured: a 60 mm brush on a
+    cylinder whose facets are 1.6 mm wide marked zero samples.
+    """
+    frames = s['frames'].setdefault(key, {})
+    if t in frames:
+        return frames[t]
+    mesh = s['targets'][key]
+    coords, idx, norm = mesh['coords'], mesh['idx'], mesh['normals']
+    a = idx[3 * t] * 3
+    b = idx[3 * t + 1] * 3
+    c = idx[3 * t + 2] * 3
+    ax, ay, az = coords[a], coords[a + 1], coords[a + 2]
+    bx, by, bz = coords[b], coords[b + 1], coords[b + 2]
+    cx, cy, cz = coords[c], coords[c + 1], coords[c + 2]
+    ex, ey, ez = bx - ax, by - ay, bz - az
+    ln = math.sqrt(ex * ex + ey * ey + ez * ez)
+    nx, ny, nz = norm[3 * t], norm[3 * t + 1], norm[3 * t + 2]
+    if ln < 1e-12 or (nx == 0.0 and ny == 0.0 and nz == 0.0):
+        frames[t] = None            # degenerate sliver: nothing to sample
+        return None
+    e1 = (ex / ln, ey / ln, ez / ln)
+    e2 = (ny * e1[2] - nz * e1[1], nz * e1[0] - nx * e1[2], nx * e1[1] - ny * e1[0])
+    ox, oy, oz = (ax + bx + cx) / 3.0, (ay + by + cy) / 3.0, (az + bz + cz) / 3.0
+
+    def uv(px, py, pz):
+        wx, wy, wz = px - ox, py - oy, pz - oz
+        return (wx * e1[0] + wy * e1[1] + wz * e1[2],
+                wx * e2[0] + wy * e2[1] + wz * e2[2])
+
+    corners = (uv(ax, ay, az), uv(bx, by, bz), uv(cx, cy, cz))
+    longest = max(ln,
+                  math.dist((bx, by, bz), (cx, cy, cz)),
+                  math.dist((cx, cy, cz), (ax, ay, az)))
+    fr = ((ox, oy, oz), e1, e2, (nx, ny, nz), corners, longest)
+    frames[t] = fr
+    return fr
+
+
+def step_bucket(radius_cm, longest_cm):
+    """Lattice pitch as a power of two.
+
+    Bounded from above by a quarter of the brush radius, so a dab never examines more
+    than about pi*16 lattice points per triangle however large the triangle is, and
+    from above again by half the triangle so even a huge brush still resolves small
+    facets. Bucketing to powers of two keeps the lattice stable while the brush is
+    nudged about; a brush of a very different size lands in another bucket and gets
+    its own lattice rather than trying to reconcile with the old one.
+    """
+    step = min(radius_cm / SAMPLES_ACROSS_RADIUS, max(longest_cm, 1e-9) * 0.5)
+    return int(round(math.log(max(step, 1e-9), 2.0)))
+
+
+def _inside(u, v, corners):
+    (ua, va), (ub, vb), (uc, vc) = corners
+    d1 = (u - ua) * (vb - va) - (v - va) * (ub - ua)
+    d2 = (u - ub) * (vc - vb) - (v - vb) * (uc - ub)
+    d3 = (u - uc) * (va - vc) - (v - vc) * (ua - uc)
+    neg = (d1 < 0.0) or (d2 < 0.0) or (d3 < 0.0)
+    pos = (d1 > 0.0) or (d2 > 0.0) or (d3 > 0.0)
+    return not (neg and pos)
+
+
+def sample_triangle(s, key, t, point, radius_cm, marks, erase, touched=None):
+    """Mark (or unmark) the lattice points of triangle `t` that the brush covers.
+
+    The brush is a sphere; its intersection with the triangle's plane is a disc of
+    radius sqrt(r^2 - d^2), and only lattice points inside BOTH that disc and the
+    triangle are marked. That is what makes this paint a region of surface rather
+    than a list of triangles.
+    """
+    fr = tri_frame(s, key, t)
+    if fr is None:
+        return 0
+    (ox, oy, oz), e1, e2, n, corners, longest = fr
+    wx, wy, wz = point[0] - ox, point[1] - oy, point[2] - oz
+    d = wx * n[0] + wy * n[1] + wz * n[2]
+    if abs(d) >= radius_cm:
+        return 0
+    rho = math.sqrt(radius_cm * radius_cm - d * d)
+    u0 = wx * e1[0] + wy * e1[1] + wz * e1[2]
+    v0 = wx * e2[0] + wy * e2[1] + wz * e2[2]
+
+    bucket = step_bucket(radius_cm, longest)
+    step = 2.0 ** bucket
+    i0 = int(math.floor((u0 - rho) / step))
+    i1 = int(math.ceil((u0 + rho) / step))
+    j0 = int(math.floor((v0 - rho) / step))
+    j1 = int(math.ceil((v0 + rho) / step))
+    rho2 = rho * rho
+    changed = 0
+    for i in range(i0, i1 + 1):
+        u = i * step
+        du = u - u0
+        if du * du > rho2:
+            continue
+        for j in range(j0, j1 + 1):
+            v = j * step
+            dv = v - v0
+            if du * du + dv * dv > rho2:
+                continue
+            if not _inside(u, v, corners):
+                continue
+            mark = (t, bucket, i, j)
+            if erase:
+                if mark in marks:
+                    marks.discard(mark)
+                    changed += 1
+                    if touched is not None:
+                        touched.append(mark)
+            elif mark not in marks:
+                marks.add(mark)
+                changed += 1
+                if touched is not None:
+                    touched.append(mark)
+    return changed
+
+
+def sample_position(s, key, mark):
+    """Rebuild a marked sample's position, normal and area from its lattice index."""
+    t, bucket, i, j = mark
+    fr = tri_frame(s, key, t)
+    if fr is None:
+        return None
+    (ox, oy, oz), e1, e2, n, _corners, _longest = fr
+    step = 2.0 ** bucket
+    u = i * step
+    v = j * step
+    return ((ox + e1[0] * u + e2[0] * v,
+             oy + e1[1] * u + e2[1] * v,
+             oz + e1[2] * u + e2[2] * v), n, step * step, e1, e2, step)
+
+
+# --------------------------------------------------------------------------- #
+# turning a cursor position into a point on the model
+# --------------------------------------------------------------------------- #
+
+def ray_from_view(vp, pt2d, s=None):
+    """Ray through a viewport point, as (origin, direction) in model cm.
+
+    viewToModelSpace gives a point ON the ray at an unspecified depth, but not the
+    direction, and the direction differs between a perspective and an orthographic
+    camera. Rather than trusting cameraType - "perspective with ortho faces" behaves
+    as either one depending on the current view - both candidates are built and the
+    one that reprojects back onto the cursor is kept. That test is two projections
+    and removes the whole question.
+    """
+    p = vp.viewToModelSpace(pt2d)
+    cam = vp.camera
+    eye = cam.eye
+    view_dir = adsk.core.Vector3D.create(cam.target.x - eye.x, cam.target.y - eye.y,
+                                         cam.target.z - eye.z)
+    view_dir.normalize()
+    to_p = adsk.core.Vector3D.create(p.x - eye.x, p.y - eye.y, p.z - eye.z)
+
+    # THE ORTHOGRAPHIC ORIGIN MUST BE PULLED BACK TO THE EYE PLANE.
+    # viewToModelSpace returns a point on the ray at an arbitrary depth, and in
+    # practice that depth is the target - i.e. somewhere in the middle of the model.
+    # A ray starting there misses everything between it and the camera, which is
+    # exactly the half of a part you are looking at. Measured: painting the near side
+    # of a cylinder scored 0 hits, and the far side scored fine.
+    fwd = (view_dir.x, view_dir.y, view_dir.z)
+    focal = max(eye.distanceTo(cam.target), 1.0)
+
+    # THE ORTHOGRAPHIC ORIGIN MUST BE PULLED BACK IN FRONT OF THE EYE.
+    # viewToModelSpace returns a point on the ray at an arbitrary depth. A ray
+    # starting there misses everything between it and the camera - exactly the half
+    # of the part you are looking at. Solving for origin_along = -focal relative to
+    # the eye puts the start one focal length in front of the camera wherever the
+    # unprojected point happened to land, behind the eye included.
+    along = fp_fit.dot((p.x - eye.x, p.y - eye.y, p.z - eye.z), fwd)
+    back = along + focal
+    ortho_origin = adsk.core.Point3D.create(p.x - view_dir.x * back,
+                                            p.y - view_dir.y * back,
+                                            p.z - view_dir.z * back)
+
+    candidates = []
+    if to_p.length > 1e-9:
+        # ... and the perspective direction must be forced to point INTO the screen.
+        # When viewToModelSpace lands behind the eye, eye->p points backwards, and
+        # the reprojection test below cannot catch it: under an orthographic
+        # projection a point behind the camera lands on the very same pixel. Measured
+        # as dir = (0, -0.99, 0.13) on a camera looking down +Y - every ray missed.
+        if fp_fit.dot((to_p.x, to_p.y, to_p.z), fwd) < 0.0:
+            to_p = adsk.core.Vector3D.create(-to_p.x, -to_p.y, -to_p.z)
+        to_p.normalize()
+        candidates.append(('perspective', eye, to_p))
+    candidates.append(('orthographic', ortho_origin, view_dir))
+
+    # Deliberately NOT cached. The test is two projections, and the answer changes
+    # the moment the view switches between an ortho face and a perspective view -
+    # a cached mode would then aim the brush somewhere else entirely. Measured: the
+    # losing candidate is ~600 px out at the edge of the viewport.
+    scale = max(1.0, eye.distanceTo(cam.target)) * 0.1
+    best, best_err = None, None
+    for mode, origin, d in candidates:
+        probe = adsk.core.Point3D.create(origin.x + d.x * scale, origin.y + d.y * scale,
+                                         origin.z + d.z * scale)
+        back = vp.modelToViewSpace(probe)
+        if back is None:
+            continue
+        err = math.hypot(back.x - pt2d.x, back.y - pt2d.y)
+        if best_err is None or err < best_err:
+            best, best_err = (mode, origin, d), err
+    if best is None:
+        return eye, view_dir
+    if s is not None:
+        s['ray_mode'] = best[0]          # reporting only; never read back
+    return best[1], best[2]
+
+
+def hit_model(app, s, origin, direction, allowed=None):
+    """Nearest point where the ray meets a paintable body. (point, key) or None.
+
+    Fusion does the intersection natively - calculateCollisionsWithRay for a mesh
+    body, findBRepUsingRay for the solids - which is both faster and more faithful
+    to what is on screen than re-deriving it from the display mesh in Python.
+    """
+    best = None
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    root = design.rootComponent
+
+    for key, mesh in s['targets'].items():
+        if allowed is not None and key != allowed:
+            continue
+        if not mesh['is_mesh']:
+            continue
+        try:
+            pts = mesh['body'].calculateCollisionsWithRay(origin, direction)
+        except Exception:
+            continue
+        for p in pts:
+            d = origin.distanceTo(p)
+            if best is None or d < best[0]:
+                best = (d, (p.x, p.y, p.z), key)
+            break
+
+    try:
+        hits = adsk.core.ObjectCollection.create()
+        ents = root.findBRepUsingRay(origin, direction,
+                                     adsk.fusion.BRepEntityTypes.BRepFaceEntityType,
+                                     -1, True, hits)
+    except Exception:
+        ents = None
+    if ents:
+        for i in range(ents.count):
+            face = ents.item(i)
+            try:
+                key = body_key(face.body)
+            except Exception:
+                continue
+            if key not in s['targets']:
+                continue
+            if allowed is not None and key != allowed:
+                continue
+            p = hits.item(i)
+            d = origin.distanceTo(p)
+            if best is None or d < best[0]:
+                best = (d, (p.x, p.y, p.z), key)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+# --------------------------------------------------------------------------- #
+# the brush
+# --------------------------------------------------------------------------- #
+
+def paint_at(app, s, pt2d, through, erase, diameter_mm, scope, viewport=None):
+    """One dab. THE only path by which anything gets painted.
+
+    through : False keeps the dab on the surface facing you - a triangle is taken
+              only if its normal opposes the ray. True paints everything inside the
+              brush sphere, so a dab goes clean through the far wall as well, which
+              is what 3-matic's mark-through does.
+    """
+    vp = viewport or app.activeViewport
+    ensure_targets(app, s)
+    if not s['targets']:
+        return {'painted': 0, 'reason': 'nothing visible to paint on',
+                'added': {}, 'erased': False}
+
+    origin, direction = ray_from_view(vp, pt2d, s)
+    allowed = s['locked'] if scope == SCOPE_ONE else None
+    hit = hit_model(app, s, origin, direction, allowed)
+    if hit is None:
+        return {'painted': 0, 'reason': 'the brush is not over the model',
+                'added': {}, 'erased': False}
+    point, key = hit
+
+    if scope == SCOPE_ONE and s['locked'] is None:
+        s['locked'] = key
+    keys = [s['locked']] if (scope == SCOPE_ONE and s['locked']) else list(s['targets'])
+
+    radius = diameter_mm * MM * 0.5
+    dir_t = (direction.x, direction.y, direction.z)
+    changed = 0
+    added = {}
+    erased = False
+    for k in keys:
+        if k not in s['targets']:
+            continue
+        mesh = s['targets'][k]
+        norm = mesh['normals']
+        got = triangles_near(s, k, point, radius)
+        if not got:
+            continue
+        marks = s['samples'].setdefault(k, set())
+        # what THIS dab added, so the overlay can append a few quads instead of
+        # rebuilding the whole patch every dab
+        fresh = []
+        for t in got:
+            if not through:
+                # facing test: the far wall of a closed body has its normal pointing
+                # away from the camera, so this is what keeps a dab on the near side
+                if (norm[3 * t] * dir_t[0] + norm[3 * t + 1] * dir_t[1]
+                        + norm[3 * t + 2] * dir_t[2]) >= 0.0:
+                    continue
+            changed += sample_triangle(s, k, t, point, radius, marks, erase, fresh)
+        if fresh:
+            if erase:
+                erased = True
+            else:
+                added[k] = fresh
+    s['dabs'] += 1
+    s['last_dab'] = point
+    return {'painted': changed, 'total': painted_count(s), 'point': point,
+            'body': s['targets'][key]['name'], 'ray_mode': s['ray_mode'],
+            'added': added, 'erased': erased}
+
+
+def painted_count(s):
+    return sum(len(v) for v in s['samples'].values())
+
+
+def painted_area_mm2(s):
+    """Roughly how much surface is marked. Approximate on purpose: each triangle
+    carries its own lattice anchored on its own centroid, so along a shared edge the
+    two lattices do not interlock and the cells there overlap a little."""
+    total = 0.0
+    for marks in s['samples'].values():
+        for (_t, b, _i, _j) in marks:
+            step = 2.0 ** b
+            total += step * step
+    return total * CM * CM
+
+
+def clear_paint(s):
+    s['samples'] = {}
+    s['locked'] = None
+    s['fit'] = None
+    s['fit_error'] = None
+
+
+# --------------------------------------------------------------------------- #
+# painted triangles -> the numbers the fit wants
+# --------------------------------------------------------------------------- #
+
+def painted_geometry(s):
+    """The marked samples as points, normals and area weights.
+
+    One point per marked lattice cell, carrying its parent triangle's normal and the
+    cell's area. Every point lies inside the region the brush actually covered, which
+    is the whole reason the lattice exists - fitting a triangle's corners instead
+    would drag in surface the brush never touched.
+
+    On a mesh body the samples are exactly on the surface, because the triangles ARE
+    the surface. On a BRep body they lie on the display tessellation, so a point in
+    the middle of a coarse facet sits inside the true face by the usual chord amount;
+    the reported deviation shows it rather than hiding it.
+    """
+    verts, weights, normals = [], [], []
+    for key, marks in s['samples'].items():
+        if not marks:
+            continue
+        for mark in marks:
+            got = sample_position(s, key, mark)
+            if got is None:
+                continue
+            pos, n, area, _e1, _e2, _step = got
+            verts.append(pos)
+            normals.append(n)
+            weights.append(area)
+    return verts, weights, normals
+
+
+def run_fit(s):
+    """Fit the painted patch. Stores the result on the session; never raises."""
+    s['fit'] = None
+    s['fit_error'] = None
+    verts, weights, normals = painted_geometry(s)
+    if len(verts) < 3:
+        s['fit_error'] = 'paint some surface first'
+        return None
+    try:
+        if s['kind'] == 'cylinder':
+            s['fit'] = fp_fit.fit_cylinder(verts, normals=normals, weights=weights)
+        else:
+            mean_n = [0.0, 0.0, 0.0]
+            for n, w in zip(normals, weights):
+                mean_n[0] += n[0] * w
+                mean_n[1] += n[1] * w
+                mean_n[2] += n[2] * w
+            s['fit'] = fp_fit.fit_plane(verts, weights=weights, hint_normal=tuple(mean_n))
+    except fp_fit.FitError as exc:
+        s['fit_error'] = str(exc)
+    except Exception:
+        s['fit_error'] = short_error(traceback.format_exc())
+    return s['fit']
+
+
+# --------------------------------------------------------------------------- #
+# what the dialog says
+# --------------------------------------------------------------------------- #
+
+def report(s):
+    n = painted_count(s)
+    if not n:
+        return ('<b>Nothing painted yet.</b><br/>Drag the left mouse button across '
+                'the surface. Hold <b>Shift</b> to flip the through setting for as '
+                'long as it is held, <b>Ctrl</b> to erase.')
+    lines = ['<b>%d samples painted</b>  (about %.1f mm2 of surface)'
+             % (n, painted_area_mm2(s))]
+    if s['locked'] and s['locked'] in s['targets']:
+        lines.append('on %s' % _esc(s['targets'][s['locked']]['name']))
+    if s['fit_error']:
+        lines.append('<br/><b>No fit:</b> %s' % _esc(s['fit_error']))
+        return '<br/>'.join(lines)
+    f = s['fit']
+    if not f:
+        return '<br/>'.join(lines)
+    lines.append('')
+    if f['kind'] == 'cylinder':
+        lines.append('<b>Diameter %.4f mm</b>  (radius %.4f)'
+                     % (f['radius'] * 2 * CM, f['radius'] * CM))
+        lines.append('Axis  %.5f, %.5f, %.5f' % f['axis'])
+        lines.append('Through  %.3f, %.3f, %.3f mm'
+                     % tuple(v * CM for v in f['axis_point']))
+        lines.append('Painted length %.3f mm, sweep %.0f deg'
+                     % (f['length'] * CM, f['sweep_deg']))
+        chosen = s.get('diameter_out') or 0.0
+        if chosen > 0.0 and abs(chosen - f['radius'] * 2.0) > 1e-7:
+            try:
+                verts, weights, _n = painted_geometry(s)
+                rms, worst = fp_fit.cylinder_residuals(
+                    verts, weights, f['axis_point'], f['axis'], chosen * 0.5)
+                lines.append('<b>Creating at %.4f mm</b> - against that size the '
+                             'painted surface is rms %.4f, worst %.4f mm'
+                             % (chosen * CM, rms * CM, worst * CM))
+            except Exception:
+                log('chosen-size residuals failed: %s' % traceback.format_exc())
+                lines.append('<b>Creating at %.4f mm</b>' % (chosen * CM))
+        why = implausible(f)
+        if why:
+            lines.append('<b>Not drawing this fit: %s.</b> Paint further round the '
+                         'curve before trusting the number.' % why)
+        elif f['sweep_deg'] < 45.0:
+            lines.append('<b>Only %.0f deg of the circumference is painted</b> - the '
+                         'radius is weakly constrained. Paint further round.'
+                         % f['sweep_deg'])
+    else:
+        lines.append('<b>Normal  %.5f, %.5f, %.5f</b>' % f['normal'])
+        lines.append('Through  %.3f, %.3f, %.3f mm'
+                     % tuple(v * CM for v in f['origin']))
+        lines.append('Patch %.2f x %.2f mm'
+                     % ((f['u_max'] - f['u_min']) * CM, (f['v_max'] - f['v_min']) * CM))
+    lines.append('Deviation  rms %.4f mm, worst %.4f mm'
+                 % (f['rms'] * CM, f['max_dev'] * CM))
+    return '<br/>'.join(lines)
+
+
+def _esc(t):
+    return (str(t).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'))
+
+
+# --------------------------------------------------------------------------- #
+# custom graphics
+# --------------------------------------------------------------------------- #
+
+def graphics_root(app):
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    if not design:
+        return None
+    return design.rootComponent.customGraphicsGroups
+
+
+def clear_graphics(app):
+    try:
+        cg = graphics_root(app)
+        if cg:
+            while cg.count:
+                cg.item(0).deleteMe()
+    except Exception:
+        pass
+
+
+def _kill(group):
+    try:
+        if group:
+            group.deleteMe()
+    except Exception:
+        pass                    # already gone: Fusion wipes groups on an input write
+
+
+def _touch_view(app):
+    try:
+        app.activeViewport.refresh()
+    except Exception:
+        pass
+
+
+def draw_overlay(app, s):
+    """Rebuild the painted patch and the fitted primitive, leaving the cursor alone.
+
+    Kept in its own group so that moving the mouse - which happens at screen refresh
+    rate - only has to rebuild a 64-segment ring, not several thousand quads.
+    """
+    cg = graphics_root(app)
+    if cg is None:
+        return
+    st = state()
+    st.pending = {}
+    t0 = time.perf_counter()
+    _kill(getattr(st, 'g_overlay', None))
+    st.g_overlay = None
+    g = cg.add()
+    _draw_painted(g, s)
+    if s.get('fit'):
+        _draw_fit(g, s['fit'], s['kind'])
+    st.g_overlay = g
+    st.last_draw = {'entities': g.count, 'groups': cg.count,
+                    'painted': painted_count(s),
+                    'ms': round((time.perf_counter() - t0) * 1000.0, 1)}
+    _touch_view(app)
+
+
+def draw_added(app, s, added, force=False):
+    """Append just this dab's quads to the overlay instead of rebuilding it.
+
+    A stroke is hundreds of dabs; rebuilding the whole patch on each one makes the
+    cost of a dab grow with everything painted so far, which is what made dragging
+    crawl. Appending keeps a dab proportional to what the dab itself marked. The
+    entities are consolidated back into one mesh when the stroke ends.
+    """
+    st = state()
+    pending = getattr(st, 'pending', None)
+    if pending is None:
+        pending = st.pending = {}
+    for key, marks in (added or {}).items():
+        pending.setdefault(key, []).extend(marks)
+    if not pending:
+        return
+    # Batched on a timer, because each addMesh costs about 5 ms whatever it contains -
+    # so one call per dab is what made a drag lag, not the amount of geometry. A
+    # flush every 40 ms keeps the paint visibly live while cutting the calls by an
+    # order of magnitude. flush=True forces it, for the end of a stroke.
+    now = time.perf_counter()
+    last = getattr(st, 'last_flush', 0.0)
+    if not force and (now - last) < 0.04:
+        return
+    g = getattr(st, 'g_overlay', None)
+    try:
+        _ = g.count if g else None
+    except Exception:
+        g = None                                   # stale handle: it was wiped
+    if g is None:
+        st.pending = {}
+        draw_overlay(app, s)
+        return
+    t0 = time.perf_counter()
+    n = 0
+    for key, marks in pending.items():
+        n += _draw_marks(g, s, key, marks)
+    st.pending = {}
+    st.last_flush = now
+    st.last_draw = {'entities': g.count, 'appended': n,
+                    'painted': painted_count(s),
+                    'ms': round((time.perf_counter() - t0) * 1000.0, 1)}
+    _touch_view(app)
+
+
+def draw_cursor(app, s, brush):
+    """Move the brush ring. It is built ONCE and repositioned by its transform.
+
+    Rebuilding the ring each move measured 4.9 ms average and 14 ms at worst - on its
+    own enough to make a drag stutter, because creating custom graphics is expensive
+    while setting a matrix is not. So the ring is a unit circle in XY, created once,
+    and every move just writes a 4x4 that scales it to the brush radius and lands it
+    on the surface under the cursor.
+    """
+    cg = graphics_root(app)
+    if cg is None:
+        return
+    st = state()
+    if not brush:
+        ring = getattr(st, 'g_cursor', None)
+        try:
+            if ring:
+                ring.isVisible = False
+        except Exception:
+            st.g_cursor = None
+        return
+    centre, axis, radius = brush
+    ring = getattr(st, 'g_cursor', None)
+    try:
+        _ = ring.isVisible if ring else None
+    except Exception:
+        ring = None                                   # wiped by a dialog write
+    if ring is None:
+        g = cg.add()
+        coords = _circle_points((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.0)
+        cgc = adsk.fusion.CustomGraphicsCoordinates.create(coords)
+        ring = _solid(g.addLines(cgc, _loop_indices(64), False), BRUSH_COLOUR, 3)
+        try:
+            ring.weight = 2.0
+        except Exception:
+            pass
+        st.g_cursor = ring
+    e1, e2 = fp_fit.perp_frame(axis)
+    m = adsk.core.Matrix3D.create()
+    m.setWithArray([e1[0] * radius, e2[0] * radius, axis[0], centre[0],
+                    e1[1] * radius, e2[1] * radius, axis[1], centre[1],
+                    e1[2] * radius, e2[2] * radius, axis[2], centre[2],
+                    0.0, 0.0, 0.0, 1.0])
+    try:
+        ring.transform = m
+        ring.isVisible = True
+    except Exception:
+        st.g_cursor = None
+    # NO viewport.refresh() HERE. Measured at 3.5 ms against 0.16 ms for the matrix
+    # write itself, so forcing a redraw every mouse event was most of the cost of
+    # the cursor. Fusion repaints the viewport on its own while the mouse is moving
+    # over it; the batched paint flush below refreshes at a bounded rate to guarantee
+    # newly painted area appears even if the pointer stops.
+
+
+def redraw(app, s, brush=None):
+    """Everything from scratch. Used when the patch changed wholesale, or after a
+    dialog write wiped the groups; a stroke uses draw_added / draw_cursor instead."""
+    cg = graphics_root(app)
+    if cg is None:
+        return
+    st = state()
+    try:
+        while cg.count:
+            cg.item(0).deleteMe()
+    except Exception:
+        return
+    st.g_overlay = None
+    st.g_cursor = None
+    draw_overlay(app, s)
+    draw_cursor(app, s, brush)
+
+
+def _solid(entity, rgb, priority=0):
+    entity.color = adsk.fusion.CustomGraphicsSolidColorEffect.create(
+        adsk.core.Color.create(rgb[0], rgb[1], rgb[2], 255))
+    entity.depthPriority = priority
+    return entity
+
+
+def _draw_painted(group, s):
+    """One little quad per marked sample, so what you see is the region you painted.
+
+    Drawing the parent triangles instead would show a patch far larger than the brush
+    on any coarse mesh - the overlay has to agree with what the fit is actually using.
+    """
+    for key, marks in s['samples'].items():
+        if marks and key in s['targets']:
+            _draw_marks(group, s, key, marks)
+
+
+def _draw_marks(group, s, key, marks):
+    """One mesh entity holding a quad per mark. Returns how many quads it drew."""
+    coords_out, index_out = [], []
+    base = 0
+    for mark in marks:
+        got = sample_position(s, key, mark)
+        if got is None:
+            continue
+        (px, py, pz), n, _area, e1, e2, step = got
+        # lift off the surface so it wins the depth test instead of z-fighting
+        off = max(step * 0.02, 1e-4)
+        px += n[0] * off
+        py += n[1] * off
+        pz += n[2] * off
+        # a shade over half a pitch: neighbouring facets each carry their own
+        # lattice, so exactly-tiling quads leave visible seams along every
+        # shared edge. Overlap is cosmetic and does not touch the fit.
+        h = step * 0.62
+        ux, uy, uz = e1[0] * h, e1[1] * h, e1[2] * h
+        vx, vy, vz = e2[0] * h, e2[1] * h, e2[2] * h
+        coords_out.extend((px - ux - vx, py - uy - vy, pz - uz - vz,
+                           px + ux - vx, py + uy - vy, pz + uz - vz,
+                           px + ux + vx, py + uy + vy, pz + uz + vz,
+                           px - ux + vx, py - uy + vy, pz - uz + vz))
+        index_out.extend((base, base + 1, base + 2, base, base + 2, base + 3))
+        base += 4
+    if not index_out:
+        return 0
+    cgc = adsk.fusion.CustomGraphicsCoordinates.create(coords_out)
+    _solid(group.addMesh(cgc, index_out, [], []), PAINT_COLOUR, 1)
+    return base // 4
+
+
+def _circle_points(centre, axis, radius, n=64):
+    e1, e2 = fp_fit.perp_frame(axis)
+    out = []
+    for i in range(n):
+        a = 2.0 * math.pi * i / n
+        c, sn = math.cos(a) * radius, math.sin(a) * radius
+        out.extend((centre[0] + e1[0] * c + e2[0] * sn,
+                    centre[1] + e1[1] * c + e2[1] * sn,
+                    centre[2] + e1[2] * c + e2[2] * sn))
+    return out
+
+
+def _loop_indices(n, base=0):
+    idx = []
+    for i in range(n):
+        idx.extend((base + i, base + (i + 1) % n))
+    return idx
+
+
+def implausible(f):
+    """Is this fit too weakly constrained to be worth drawing?
+
+    A patch that is nearly flat still yields a cylinder - one with an enormous
+    radius. Drawing it puts a metre-wide wireframe into a scene of centimetre parts,
+    which blows up the view extents and makes the camera appear to lurch. The number
+    still gets reported, with its sweep, so the user can see it is meaningless; it
+    just does not get drawn.
+    """
+    if f['kind'] != 'cylinder':
+        return None
+    span = max(f['length'], 1e-9)
+    if f['sweep_deg'] < 6.0:
+        return 'only %.0f deg of arc is painted' % f['sweep_deg']
+    if f['radius'] > 40.0 * span and f['sweep_deg'] < 30.0:
+        return 'the patch is nearly flat, so the radius is unconstrained'
+    return None
+
+
+def _draw_fit(group, f, kind):
+    if implausible(f):
+        return
+    coords, idx = [], []
+    if kind == 'cylinder':
+        pad = max(f['length'] * 0.05, f['radius'] * 0.1)
+        for end in (fp_fit.add(f['start'], fp_fit.scale(f['axis'], -pad)),
+                    fp_fit.add(f['end'], fp_fit.scale(f['axis'], pad))):
+            base = len(coords) // 3
+            coords.extend(_circle_points(end, f['axis'], f['radius']))
+            idx.extend(_loop_indices(64, base))
+        for i in range(0, 64, 8):          # a few rules so it reads as a cylinder
+            idx.extend((i, 64 + i))
+        a = fp_fit.add(f['start'], fp_fit.scale(f['axis'], -pad))
+        b = fp_fit.add(f['end'], fp_fit.scale(f['axis'], pad))
+        base = len(coords) // 3
+        coords.extend((a[0], a[1], a[2], b[0], b[1], b[2]))
+        idx.extend((base, base + 1))
+    else:
+        o, u, v = f['origin'], f['u'], f['v']
+        pu = (f['u_max'] - f['u_min']) * 0.05
+        pv = (f['v_max'] - f['v_min']) * 0.05
+        corners = [(f['u_min'] - pu, f['v_min'] - pv), (f['u_max'] + pu, f['v_min'] - pv),
+                   (f['u_max'] + pu, f['v_max'] + pv), (f['u_min'] - pu, f['v_max'] + pv)]
+        for a, b in corners:
+            p = fp_fit.add(o, fp_fit.add(fp_fit.scale(u, a), fp_fit.scale(v, b)))
+            coords.extend(p)
+        idx.extend(_loop_indices(4))
+        n_len = max((f['u_max'] - f['u_min']), (f['v_max'] - f['v_min'])) * 0.25
+        tip = fp_fit.add(o, fp_fit.scale(f['normal'], n_len))
+        base = len(coords) // 3
+        coords.extend((o[0], o[1], o[2], tip[0], tip[1], tip[2]))
+        idx.extend((base, base + 1))
+    if not idx:
+        return
+    cgc = adsk.fusion.CustomGraphicsCoordinates.create(coords)
+    entity = group.addLines(cgc, idx, False)
+    _solid(entity, FIT_COLOUR, 2)
+    try:
+        entity.weight = 2.0
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# outputs
+# --------------------------------------------------------------------------- #
+
+def is_parametric(design):
+    return design.designType == adsk.fusion.DesignTypes.ParametricDesignType
+
+
+ATTR_GROUP = 'FitPrimitives'
+GLASS_SOURCE = 'Glass (Bronze)'
+GLASS_NAME = 'Fit Primitives Glass'
+GLASS_TINT = (0, 238, 250)
+GLASS_ROUGHNESS = 1.0
+
+
+def source_name(s):
+    """Name of the body the patch was painted on - it goes into the output names."""
+    key = s.get('locked')
+    if key and key in s['targets']:
+        return s['targets'][key]['name']
+    best, most = None, -1
+    for k, marks in s['samples'].items():
+        if k in s['targets'] and len(marks) > most:
+            best, most = s['targets'][k]['name'], len(marks)
+    return best or 'Body'
+
+
+def output_name(s):
+    return 'Fit_%s_%s' % ('Cylinder' if s['kind'] == 'cylinder' else 'Plane',
+                          source_name(s))
+
+
+def glass_appearance(app, design):
+    """A copy of Glass (Bronze), tinted and roughened to match the reference.
+
+    Copied into the design rather than used from the library, because library
+    appearances are read-only - the tint and roughness have to be set on a local
+    copy. Everything else in that appearance (transparent distance 30, IOR 1.52)
+    already matches, so only those two are touched.
+    """
+    try:
+        existing = design.appearances.itemByName(GLASS_NAME)
+        if existing:
+            return existing
+    except Exception:
+        pass
+    src = None
+    for i in range(app.materialLibraries.count):
+        lib = app.materialLibraries.item(i)
+        try:
+            found = lib.appearances.itemByName(GLASS_SOURCE)
+        except Exception:
+            found = None
+        if found:
+            src = found
+            break
+    if src is None:
+        return None
+    ap = design.appearances.addByCopy(src, GLASS_NAME)
+    if ap is None:
+        return None
+    props = ap.appearanceProperties
+    # The appearance has two Color properties; the glass tint is the one belonging
+    # to the transparency group, so find it by walking back from that group's marker
+    # rather than by guessing an index.
+    tint = None
+    for i in range(props.count):
+        if props.item(i).name == 'Transparent Distance':
+            for j in range(i, -1, -1):
+                if props.item(j).objectType.endswith('ColorProperty'):
+                    tint = props.item(j)
+                    break
+            break
+    try:
+        if tint is not None:
+            tint.value = adsk.core.Color.create(GLASS_TINT[0], GLASS_TINT[1],
+                                                GLASS_TINT[2], 0)
+    except Exception:
+        log('could not set the glass tint\n%s' % traceback.format_exc())
+    for i in range(props.count):
+        pr = props.item(i)
+        if pr.name == 'Roughness':
+            try:
+                pr.value = GLASS_ROUGHNESS
+            except Exception:
+                pass
+            break
+    return ap
+
+
+def create_outputs(app, s, which):
+    """Turn the fit into real geometry. Returns a list of human-readable lines.
+
+    NO HELPER BODY. The API reference calls setByPlane and setByLine direct-modelling
+    only, and they do fail in a parametric design - but they are accepted INSIDE a
+    BaseFeature edit, which is a direct-modelling context. Measured. So construction
+    geometry is created in there and nothing else is left behind: asking for a
+    construction plane no longer drops a surface into the browser alongside it.
+
+    The base feature itself has to stay. Deleting it takes the construction geometry
+    with it - also measured - but an empty base feature in the timeline is not a body.
+    """
+    f = s['fit']
+    if not f or which == OUT_NONE:
+        return []
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    root = design.rootComponent
+    made = []
+    want_body = which in (OUT_BODY, OUT_BOTH)
+    want_constr = which in (OUT_CONSTRUCTION, OUT_BOTH)
+    name = output_name(s)
+    # the diameter the user is looking at wins over the fitted one
+    radius = f['radius'] if f['kind'] == 'cylinder' else None
+    chosen = s.get('diameter_out') or 0.0
+    if radius is not None and chosen > 0.0:
+        radius = chosen * 0.5
+
+    if want_body:
+        body = _make_body(app, design, root, f, s['kind'], name, radius)
+        if body:
+            made.append('body "%s"' % body.name)
+    if want_constr:
+        made.extend(_make_construction(app, design, root, f, s['kind'], name))
+    return made
+
+
+def _make_body(app, design, root, f, kind, name, radius=None):
+    tbm = adsk.fusion.TemporaryBRepManager.get()
+    if kind == 'cylinder':
+        if radius is None:
+            radius = f['radius']
+        pad = max(f['length'] * 0.02, radius * 0.02)
+        p1 = adsk.core.Point3D.create(*fp_fit.add(f['start'], fp_fit.scale(f['axis'], -pad)))
+        p2 = adsk.core.Point3D.create(*fp_fit.add(f['end'], fp_fit.scale(f['axis'], pad)))
+        if p1.distanceTo(p2) < 1e-6:
+            return None
+        temp = tbm.createCylinderOrCone(p1, radius, p2, radius)
+    else:
+        o, u, v = f['origin'], f['u'], f['v']
+        corners = [(f['u_min'], f['v_min']), (f['u_max'], f['v_min']),
+                   (f['u_max'], f['v_max']), (f['u_min'], f['v_max'])]
+        pts = [adsk.core.Point3D.create(
+            *fp_fit.add(o, fp_fit.add(fp_fit.scale(u, a), fp_fit.scale(v, b))))
+            for a, b in corners]
+        lines = [adsk.core.Line3D.create(pts[i], pts[(i + 1) % 4]) for i in range(4)]
+        wire, _ = tbm.createWireFromCurves(lines, False)
+        temp = tbm.createFaceFromPlanarWires([wire])
+    if temp is None:
+        return None
+    # Build the appearance BEFORE opening the edit, and apply it INSIDE - the body
+    # reference goes stale once finishEdit returns, and assigning to the stale one
+    # silently does nothing, exactly as renaming does.
+    try:
+        ap = glass_appearance(app, design)
+    except Exception:
+        ap = None
+        log('could not build the glass appearance: %s' % traceback.format_exc())
+
+    def dress(b):
+        try:
+            b.name = name
+        except Exception:
+            pass
+        try:
+            # Tag it as ours. A fitted cylinder encloses the body it was fitted to,
+            # so without this the next stroke lands on the tool's own output and the
+            # next fit is named Fit_Cylinder_Fit_Cylinder_... - observed.
+            b.attributes.add(ATTR_GROUP, 'generated', '1')
+        except Exception:
+            pass
+        if ap:
+            try:
+                b.appearance = ap
+            except Exception:
+                log('could not apply the glass appearance: %s'
+                    % traceback.format_exc())
+        try:
+            # An explicit opacity override, not just the glass appearance: it is the
+            # only way to be sure the fitted body reads as see-through in the normal
+            # shaded viewport, whatever the appearance happens to render like.
+            b.opacity = BODY_OPACITY
+        except Exception:
+            pass
+
+    if is_parametric(design):
+        base = root.features.baseFeatures.add()
+        base.startEdit()
+        try:
+            body = root.bRepBodies.add(temp, base)
+            dress(body)
+        finally:
+            base.finishEdit()
+        for b in root.bRepBodies:       # re-fetch: the one above is now stale
+            if b.name == name:
+                body = b
+                break
+    else:
+        body = root.bRepBodies.add(temp)
+        dress(body)
+    return body
+
+
+def _make_construction(app, design, root, f, kind, name):
+    """Construction geometry only - no body, in either design type.
+
+    In a parametric design setByPlane/setByLine are rejected at the top level but
+    accepted inside a BaseFeature edit, so the work is wrapped in one. The base
+    feature stays: deleting it deletes the construction geometry with it.
+    """
+    made = []
+    parametric = is_parametric(design)
+    base = None
+    if parametric:
+        base = root.features.baseFeatures.add()
+        base.startEdit()
+    try:
+        if kind == 'cylinder':
+            line = adsk.core.InfiniteLine3D.create(
+                adsk.core.Point3D.create(*f['axis_point']),
+                adsk.core.Vector3D.create(*f['axis']))
+            ip = root.constructionAxes.createInput()
+            if ip.setByLine(line):
+                ax = root.constructionAxes.add(ip)
+                if ax:
+                    ax.name = name
+                    made.append('construction axis "%s"' % ax.name)
+        else:
+            plane = adsk.core.Plane.create(adsk.core.Point3D.create(*f['origin']),
+                                           adsk.core.Vector3D.create(*f['normal']))
+            ip = root.constructionPlanes.createInput()
+            if ip.setByPlane(plane):
+                cp = root.constructionPlanes.add(ip)
+                if cp:
+                    cp.name = name
+                    made.append('construction plane "%s"' % cp.name)
+    finally:
+        if base is not None:
+            base.finishEdit()
+    if not made:
+        made.append('construction geometry could not be created here')
+        if base is not None:
+            try:
+                base.deleteMe()          # nothing went in it
+            except Exception:
+                pass
+    return made
+
+
+def _first_face(body, surface_type):
+    for face in body.faces:
+        try:
+            if face.geometry.objectType == surface_type:
+                return face
+        except Exception:
+            continue
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# the command
+# --------------------------------------------------------------------------- #
+
+def read_opts(inputs):
+    return {
+        'scope': _dropdown(inputs, 'scope', SCOPES, DEFAULTS['scope']),
+        'diameter': inputs.itemById('diameter').value * CM,
+        'through': inputs.itemById('through').value,
+        'output': _dropdown(inputs, 'output', OUTPUTS, DEFAULTS['output']),
+        'keep_paint': inputs.itemById('keep_paint').value,
+        'diameter_out': (inputs.itemById('diameter_out').value
+                         if inputs.itemById('diameter_out') else 0.0),
+    }
+
+
+def _dropdown(inputs, cid, valid, fallback):
+    """By LABEL, never by index - a reload must not shift the meaning of a choice."""
+    dd = inputs.itemById(cid)
+    if not dd:
+        return fallback
+    item = dd.selectedItem
+    if item is None or item.name not in valid:
+        return fallback
+    return item.name
+
+
+def on_created(app, cmd):
+    kind = KIND.get(cmd.parentCommandDefinition.id, 'cylinder')
+    s = new_session(app, kind)
+    opts = load_settings(kind)
+    inputs = cmd.commandInputs
+    cmd.setDialogInitialSize(400, 460)
+    cmd.isExecutedWhenPreEmpted = False
+    cmd.okButtonText = 'Create'
+
+    dd = inputs.addDropDownCommandInput('scope', 'Paint on',
+                                        adsk.core.DropDownStyles.TextListDropDownStyle)
+    for label in SCOPES:
+        dd.listItems.add(label, label == opts['scope'])
+
+    inputs.addValueInput('diameter', 'Brush diameter', 'mm',
+                         adsk.core.ValueInput.createByReal(opts['diameter'] * MM))
+    through = inputs.addBoolValueInput('through', 'Paint through the part', True,
+                                       '', opts['through'])
+    through.tooltip = ('Off, a dab only marks the surface facing you. On, it goes '
+                       'straight through and marks the far wall too.\n\n'
+                       'Holding Shift flips this for as long as you hold it.')
+
+    inputs.addTextBoxCommandInput('info', '', report(s), 9, True)
+    inputs.addBoolValueInput('clear', 'Clear painted area', False, '', False)
+
+    if kind == 'cylinder':
+        di = inputs.addValueInput('diameter_out', 'Cylinder diameter', 'mm',
+                                  adsk.core.ValueInput.createByReal(0.0))
+        di.isEnabled = False
+        di.tooltip = ('The diameter the cylinder will be created at. '
+                      'It is filled in with the fitted diameter each time you finish '
+                      'a stroke. Type over it to build a nominal size instead - the '
+                      'report then tells you how far the painted surface sits from '
+                      'the size you chose, which is the number that matters when a '
+                      'measured value is about to be rounded.')
+
+    dd = inputs.addDropDownCommandInput('output', 'Create',
+                                        adsk.core.DropDownStyles.TextListDropDownStyle)
+    for label in OUTPUTS:
+        dd.listItems.add(label, label == opts['output'])
+    inputs.addBoolValueInput('keep_paint', 'Keep the painted area visible after OK',
+                             True, '', opts['keep_paint'])
+
+    _wire_mouse(app, cmd)
+    redraw(app, s)
+
+
+def _wire_mouse(app, cmd):
+    """Attach the interaction handlers and keep them alive past this function.
+
+    Every notify() is a one-liner on purpose: a handler instance created before a
+    hot reload keeps its own compiled notify, but the module-level function it calls
+    is looked up fresh, so the logic still updates.
+    """
+    st = state()
+    st.handlers = []
+    # The handlers need the live Command to read the dialog, and args gives them no
+    # route to it, so it is parked here. Without this every mouse event is a no-op.
+    st.command = cmd
+    for handler, event in ((_MouseDown(), cmd.mouseDown),
+                           (_MouseDrag(), cmd.mouseDrag),
+                           (_MouseUp(), cmd.mouseUp),
+                           (_MouseMove(), cmd.mouseMove),
+                           (_KeyDown(), cmd.keyDown),
+                           # Owned here, not by the shell, because only a handler
+                           # that receives args.command can tell whether the command
+                           # being destroyed is the one holding the session.
+                           (_Destroy(), cmd.destroy)):
+        event.add(handler)
+        st.handlers.append(handler)
+
+
+class _MouseDown(adsk.core.MouseEventHandler):
+    def notify(self, args):
+        on_mouse(args, 'down')
+
+
+class _MouseDrag(adsk.core.MouseEventHandler):
+    def notify(self, args):
+        on_mouse(args, 'drag')
+
+
+class _MouseUp(adsk.core.MouseEventHandler):
+    def notify(self, args):
+        on_mouse(args, 'up')
+
+
+class _MouseMove(adsk.core.MouseEventHandler):
+    def notify(self, args):
+        on_mouse(args, 'move')
+
+
+class _KeyDown(adsk.core.KeyboardEventHandler):
+    def notify(self, args):
+        on_key(args)
+
+
+class _Destroy(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        on_destroy(adsk.core.Application.get(), args.command)
+
+
+def on_mouse(args, phase):
+    """All five mouse events land here. Never allowed to raise into Fusion."""
+    try:
+        st = state()
+        st.mouse_seen[phase] = st.mouse_seen.get(phase, 0) + 1
+        s = st.session
+        if s is None:
+            return
+        cmd = getattr(st, 'command', None)
+        inputs = cmd.commandInputs if cmd else None
+        if inputs is None:
+            return
+        app = adsk.core.Application.get()
+        opts = read_opts(inputs)
+        mods = args.keyboardModifiers
+        shift = bool(mods & adsk.core.KeyboardModifiers.ShiftKeyboardModifier)
+        ctrl = bool(mods & adsk.core.KeyboardModifiers.CtrlKeyboardModifier)
+        through = opts['through'] != shift          # Shift flips it while held
+        pt = args.viewportPosition
+        if pt is None:
+            return
+
+        # WHY THE STROKE IS TRACKED BY HAND RATHER THAN TRUSTING THE EVENTS.
+        # mouseDrag does not reliably carry the button in args.button, so gating the
+        # paint on it drops the whole drag and only the initial click paints. The
+        # button state is latched on mouseDown instead, and a move with the button
+        # down paints exactly like a drag - whichever of the two Fusion chooses to
+        # send, the stroke works.
+        if phase == 'down':
+            if args.button & adsk.core.MouseButtons.LeftMouseButton:
+                s['stroke'] = True
+                s['erasing'] = ctrl
+        elif phase == 'up':
+            s['stroke'] = False
+
+        painting = s.get('stroke') and phase in ('down', 'drag', 'move')
+        if painting:
+            added = paint_at(app, s, pt, through, s.get('erasing') or ctrl,
+                             opts['diameter'], opts['scope'], args.viewport)
+            # NO FIT AND NO DIALOG WRITE MID-STROKE. Fitting on every dab means a
+            # Levenberg-Marquardt solve over the whole patch tens of times a second,
+            # and writing to an input makes Fusion re-render the command AND wipes
+            # every custom graphics group, forcing a full overlay rebuild. Both are
+            # done once, when the stroke ends.
+            if added.get('erased'):
+                draw_overlay(app, s)        # erasing has to redraw from scratch
+            else:
+                draw_added(app, s, added.get('added'))
+            draw_cursor(app, s, _brush_ring(args.viewport, pt, s, opts['diameter']))
+        elif phase == 'up':
+            draw_added(app, s, None, force=True)   # flush the tail of the stroke
+            run_fit(s)
+            _refresh_info(inputs, s)        # wipes the graphics, so draw after it
+            redraw(app, s)
+        elif phase == 'move':
+            draw_cursor(app, s, _brush_ring(args.viewport, pt, s, opts['diameter']))
+    except Exception:
+        log(traceback.format_exc())
+
+
+def _brush_ring(vp, pt2d, s, diameter_mm):
+    """Where to draw the brush outline: on the model if the ray hits, otherwise
+    floating at the view plane so the size is still visible."""
+    try:
+        app = adsk.core.Application.get()
+        origin, direction = ray_from_view(vp, pt2d, s)
+        hit = hit_model(app, s, origin, direction,
+                        s['locked'] if s.get('locked') else None)
+        radius = diameter_mm * MM * 0.5
+        if hit:
+            centre = hit[0]
+        else:
+            p = vp.viewToModelSpace(pt2d)
+            centre = (p.x, p.y, p.z)
+        return centre, (direction.x, direction.y, direction.z), radius
+    except Exception:
+        return None
+
+
+def on_key(args):
+    try:
+        st = state()
+        st.mouse_seen['key'] = st.mouse_seen.get('key', 0) + 1
+        cmd = getattr(st, 'command', None)
+        if cmd is None:
+            return
+        inputs = cmd.commandInputs
+        code = args.keyCode
+        left = getattr(adsk.core.KeyCodes, 'BracketLeftKeyCode', None)
+        right = getattr(adsk.core.KeyCodes, 'BracketRightKeyCode', None)
+        step = None
+        if left is not None and code == left:
+            step = 1.0 / 1.3
+        elif right is not None and code == right:
+            step = 1.3
+        if step is None:
+            return
+        vi = inputs.itemById('diameter')
+        vi.value = max(0.01 * MM, vi.value * step)
+    except Exception:
+        log(traceback.format_exc())
+
+
+def _refresh_info(inputs, s):
+    """Put the fit back into the dialog: the report, and the editable diameter.
+
+    The diameter field is refilled from the fit at the end of every stroke, so the
+    normal order of work - paint, look, adjust, create - does what you expect, and
+    painting more never leaves a stale number sitting in the box.
+    """
+    di = inputs.itemById('diameter_out')
+    if di:
+        f = s.get('fit')
+        if f and f.get('kind') == 'cylinder':
+            di.isEnabled = True
+            s['diameter_out'] = f['radius'] * 2.0
+            try:
+                di.value = f['radius'] * 2.0        # internal cm, shown as mm
+            except Exception:
+                pass
+        else:
+            di.isEnabled = False
+    box = inputs.itemById('info')
+    if box:
+        box.formattedText = report(s)
+
+
+def on_input_changed(app, inputs, changed_id):
+    """Any change here ends with a redraw, deliberately.
+
+    Fusion discards every custom graphics group when a command input is written to,
+    so touching the brush size or the scope dropdown blanks the painted overlay.
+    Redrawing at the end of this handler - after whatever the change did - puts it
+    back. The overlay must always be the last thing drawn.
+    """
+    s = session()
+    if s is None:
+        return
+    if changed_id == 'clear':
+        btn = inputs.itemById('clear')
+        if btn and btn.value:
+            btn.value = False
+            clear_paint(s)
+            _refresh_info(inputs, s)
+    elif changed_id == 'scope':
+        if _dropdown(inputs, 'scope', SCOPES, DEFAULTS['scope']) == SCOPE_ALL:
+            s['locked'] = None
+    elif changed_id == 'diameter_out':
+        di = inputs.itemById('diameter_out')
+        if di:
+            s['diameter_out'] = di.value
+            box = inputs.itemById('info')
+            if box:
+                box.formattedText = report(s)
+    redraw(app, s)
+
+
+def on_validate(inputs):
+    s = session()
+    if s is None:
+        return False
+    return bool(s.get('fit'))
+
+
+def on_execute(app, ui, inputs):
+    s = session()
+    opts = read_opts(inputs)
+    save_settings(opts, s['kind'] if s else 'cylinder')
+    if s is None or not s.get('fit'):
+        return
+    s['keep_paint'] = opts['keep_paint']
+    made = create_outputs(app, s, opts['output'])
+    if not opts['keep_paint']:
+        clear_graphics(app)
+    # NO messageBox HERE. A modal dialog blocks Fusion's main thread outright - it
+    # froze the whole application, heartbeat included, until someone clicked it. The
+    # numbers were already on screen before OK and the new geometry is named in the
+    # browser, so the summary goes to the TEXT COMMAND window instead.
+    summary = 'Fit %s: %s' % (s['kind'], ', '.join(made) if made else 'nothing created')
+    log(summary)
+    try:
+        adsk.core.Application.log(summary)
+    except Exception:
+        pass
+
+
+def _cmd_id(cmd):
+    try:
+        return cmd.parentCommandDefinition.id
+    except Exception:
+        return '?'
+
+
+def _same_command(a, b):
+    """Is this the same live Command? Identity first, because two Python wrappers
+    for one native command are not guaranteed to be the same object; the id check
+    is the fallback and is only wrong if the same command is reopened over itself."""
+    if a is b:
+        return True
+    return _cmd_id(a) == _cmd_id(b)
+
+
+def on_destroy(app, cmd=None):
+    """Tear down - but ONLY if the command dying is the one that owns the session.
+
+    Starting Fit Plane while Fit Cylinder is open fires created-then-destroyed in
+    that order, so an unconditional teardown here deletes the session the new
+    command just built and every later stroke silently does nothing.
+    """
+    if cmd is None:
+        return          # the shell's context-free call; the core's own handler does it
+    st = state()
+    owner = getattr(st, 'command', None)
+    if owner is not None and not _same_command(cmd, owner):
+        log('destroy ignored: %s is not the session owner' % _cmd_id(cmd))
+        return
+    s = st.session
+    keep = False
+    try:
+        keep = bool(s and s.get('keep_paint'))
+    except Exception:
+        pass
+    if not keep:
+        clear_graphics(app)
+    st.session = None
+    st.handlers = []
+    st.command = None
+
+
+# --------------------------------------------------------------------------- #
+# installation
+# --------------------------------------------------------------------------- #
+
+def install(app, ui, created_handler_factory):
+    placed = []
+    for cmd_id, name in CMD_NAMES.items():
+        old = ui.commandDefinitions.itemById(cmd_id)
+        if old:
+            old.deleteMe()
+        tooltip = _TOOLTIPS[cmd_id]
+        sub = os.path.join(RES_DIR, 'cylinder' if cmd_id == CMD_CYL else 'plane')
+        folder = sub if os.path.isdir(sub) else RES_DIR
+        cmd_def = ui.commandDefinitions.addButtonDefinition(cmd_id, name, tooltip, folder)
+        cmd_def.commandCreated.add(created_handler_factory())
+        placed.append('%s -> %s' % (name, _place(ui, cmd_def) or 'NO PANEL'))
+    return '; '.join(placed)
+
+
+_TOOLTIPS = {
+    CMD_CYL: ('Fit a cylinder to a painted patch of surface.\n\n'
+              'Drag the left mouse button to paint. Shift paints through the part, '
+              'Ctrl erases. Reports the diameter, the axis and how far the surface '
+              'actually deviates from the fitted cylinder.'),
+    CMD_PLANE: ('Fit a plane to a painted patch of surface.\n\n'
+                'Drag the left mouse button to paint. Shift paints through the part, '
+                'Ctrl erases. Reports the normal and how far the surface actually '
+                'deviates from the fitted plane.'),
+}
+
+
+def _place(ui, cmd_def):
+    for group in PANEL_GROUPS:
+        for panel_id in group:
+            panel = ui.allToolbarPanels.itemById(panel_id)
+            if panel:
+                panel.controls.addCommand(cmd_def)
+                return panel_id
+    return None
+
+
+def uninstall(ui):
+    for cmd_id in CMD_NAMES:
+        cd = ui.commandDefinitions.itemById(cmd_id)
+        if cd:
+            cd.deleteMe()
+
+
+# --------------------------------------------------------------------------- #
+# dev bridge - how this gets tested inside a live Fusion
+# --------------------------------------------------------------------------- #
+
+def dev_ping(app, job):
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    return {'doc': app.activeDocument.name if app.activeDocument else None,
+            'design': bool(design),
+            'parametric': is_parametric(design) if design else None}
+
+
+def dev_env(app, job):
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    vp = app.activeViewport
+    cam = vp.camera
+    bodies = []
+    for b in visible_bodies(app):
+        tm = triangle_mesh(b)
+        bodies.append({'name': b.name, 'mesh_body': _is_mesh_body(b),
+                       'triangles': tm.triangleCount if tm else 0})
+    return {
+        'parametric': is_parametric(design) if design else None,
+        'units': design.unitsManager.defaultLengthUnits if design else None,
+        'camera_type': cam.cameraType,
+        'viewport': [vp.width, vp.height],
+        'eye': [cam.eye.x, cam.eye.y, cam.eye.z],
+        'target': [cam.target.x, cam.target.y, cam.target.z],
+        'bodies': bodies,
+    }
+
+
+def dev_ray(app, job):
+    """Unproject a viewport point and report BOTH ray models, not just the winner.
+
+    Reporting only the winner hides the case that matters: at the exact centre of the
+    viewport the two candidates coincide, so a zero error there proves nothing. The
+    corners are where a wrong choice shows up.
+    """
+    vp = app.activeViewport
+    pt = adsk.core.Point2D.create(*job.get('at', [vp.width / 2.0, vp.height / 2.0]))
+    s = session() or new_session(app, 'cylinder')
+    ensure_targets(app, s)
+
+    p = vp.viewToModelSpace(pt)
+    cam = vp.camera
+    eye = cam.eye
+    view_dir = adsk.core.Vector3D.create(cam.target.x - eye.x, cam.target.y - eye.y,
+                                         cam.target.z - eye.z)
+    view_dir.normalize()
+    to_p = adsk.core.Vector3D.create(p.x - eye.x, p.y - eye.y, p.z - eye.z)
+    to_p.normalize()
+    scale = max(1.0, eye.distanceTo(cam.target)) * 0.1
+    errs = {}
+    for mode, origin, d in (('perspective', eye, to_p), ('orthographic', p, view_dir)):
+        probe = adsk.core.Point3D.create(origin.x + d.x * scale, origin.y + d.y * scale,
+                                         origin.z + d.z * scale)
+        back = vp.modelToViewSpace(probe)
+        errs[mode] = math.hypot(back.x - pt.x, back.y - pt.y) if back else None
+
+    fresh = dict(s)
+    fresh['ray_mode'] = None
+    origin, d = ray_from_view(vp, pt, fresh)
+    hit = hit_model(app, s, origin, d)
+    return {'at': [pt.x, pt.y], 'camera_type': cam.cameraType,
+            'origin': [origin.x, origin.y, origin.z], 'dir': [d.x, d.y, d.z],
+            'reprojection_error_px': errs, 'chosen': fresh.get('ray_mode'),
+            'origin_is_eye': abs(origin.x - eye.x) < 1e-9 and abs(origin.y - eye.y) < 1e-9,
+            'hit': None if hit is None else {'point_mm': [v * CM for v in hit[0]],
+                                             'body': s['targets'][hit[1]]['name']}}
+
+
+def dev_open(app, job):
+    ui = app.userInterface
+    cmd_id = CMD_PLANE if job.get('kind') == 'plane' else CMD_CYL
+    cd = ui.commandDefinitions.itemById(cmd_id)
+    if cd is None:
+        return {'ok': False, 'error': 'command %s is not registered' % cmd_id}
+    cd.execute()
+    adsk.doEvents()
+    return {'opened': cmd_id}
+
+
+def dev_paint(app, job):
+    """Paint at one or more viewport points, exactly as a drag would."""
+    s = session()
+    if s is None:
+        return {'error': 'no command is open - run the open job first'}
+    vp = app.activeViewport
+    pts = job.get('points') or [[vp.width / 2.0, vp.height / 2.0]]
+    through = bool(job.get('through', False))
+    erase = bool(job.get('erase', False))
+    diameter = float(job.get('diameter', 5.0))
+    scope = job.get('scope', SCOPE_ONE)
+    results = []
+    for xy in pts:
+        results.append(paint_at(app, s, adsk.core.Point2D.create(xy[0], xy[1]),
+                                through, erase, diameter, scope, vp))
+    run_fit(s)
+    st = state()
+    if getattr(st, 'command', None):
+        _refresh_info(st.command.commandInputs, s)
+    redraw(app, s)
+    return {'dabs': results, 'painted': painted_count(s), 'fit': _fit_json(s),
+            'error': s.get('fit_error')}
+
+
+def dev_paint_world(app, job):
+    """Paint at model-space points (mm) by projecting them to the viewport first.
+
+    The point of going through the viewport rather than straight to the triangles is
+    that this then exercises the real path - unproject, ray, hit, brush - so a
+    repeatable scripted stroke tests the same code a drag does. Points facing away
+    from the camera are reported as misses rather than silently skipped.
+    """
+    s = session()
+    if s is None:
+        return {'error': 'no command is open - run the open job first'}
+    vp = app.activeViewport
+    through = bool(job.get('through', False))
+    erase = bool(job.get('erase', False))
+    diameter = float(job.get('diameter', 5.0))
+    scope = job.get('scope', SCOPE_ALL)
+    misses = 0
+    detail = []
+    verbose = bool(job.get('verbose'))
+    for xyz in job.get('points', []):
+        p3 = adsk.core.Point3D.create(xyz[0] * MM, xyz[1] * MM, xyz[2] * MM)
+        pt = vp.modelToViewSpace(p3)
+        if pt is None:
+            misses += 1
+            if verbose:
+                detail.append({'at': xyz, 'projected': None})
+            continue
+        r = paint_at(app, s, pt, through, erase, diameter, scope, vp)
+        # a miss is the RAY missing the model - not a dab that changed nothing
+        # because those triangles were already painted by an overlapping dab
+        if r.get('reason'):
+            misses += 1
+        if verbose and len(detail) < 12:
+            hp = r.get('point')
+            detail.append({'at': xyz, 'projected': [pt.x, pt.y],
+                           'painted': r.get('painted'), 'reason': r.get('reason'),
+                           'hit_mm': [v * CM for v in hp] if hp else None,
+                           'hit_body': r.get('body'),
+                           'gap_mm': (math.dist([v * CM for v in hp], xyz)
+                                      if hp else None)})
+    run_fit(s)
+    # REFRESH THE DIALOG FIRST, THEN DRAW.
+    # Writing to a command input makes Fusion re-render the command, and that wipes
+    # every custom graphics group in the document. Drawing afterwards is the whole
+    # difference between an overlay you can see and an empty group. on_mouse already
+    # does it in this order; these dev commands must match it or they test a
+    # different code path from the one the mouse takes.
+    st = state()
+    if getattr(st, 'command', None):
+        _refresh_info(st.command.commandInputs, s)
+    redraw(app, s)
+    out = {'painted': painted_count(s), 'misses': misses, 'fit': _fit_json(s),
+           'error': s.get('fit_error')}
+    if verbose:
+        cam = vp.camera
+        out['detail'] = detail
+        out['camera_eye_mm'] = [cam.eye.x * CM, cam.eye.y * CM, cam.eye.z * CM]
+        out['camera_target_mm'] = [cam.target.x * CM, cam.target.y * CM,
+                                   cam.target.z * CM]
+        out['targets'] = [m['name'] for m in s['targets'].values()]
+    return out
+
+
+def dev_pick_raw(app, job):
+    """What the two native pickers return, UNFILTERED, for one model point.
+
+    hit_model throws away any hit whose body is not in the target table, so when it
+    reports nothing there is no way to tell a genuine miss from a hit that was
+    discarded on a key mismatch. This shows the difference.
+    """
+    vp = app.activeViewport
+    s = session() or new_session(app, 'cylinder')
+    ensure_targets(app, s)
+    xyz = job.get('at_mm')
+    if xyz:
+        pt = vp.modelToViewSpace(adsk.core.Point3D.create(*[v * MM for v in xyz]))
+    else:
+        pt = adsk.core.Point2D.create(vp.width / 2.0, vp.height / 2.0)
+    origin, d = ray_from_view(vp, pt, None)
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    root = design.rootComponent
+
+    hits = adsk.core.ObjectCollection.create()
+    ents = root.findBRepUsingRay(                 # positional only: the binding
+        origin, d,                                # rejects keyword arguments
+        adsk.fusion.BRepEntityTypes.BRepFaceEntityType, -1, True, hits)
+    brep = []
+    for i in range(ents.count if ents else 0):
+        face = ents.item(i)
+        b = face.body
+        brep.append({
+            'body_name': b.name,
+            'key': body_key(b),
+            'has_assembly_context': bool(getattr(b, 'assemblyContext', None)),
+            'native_key': body_key(b.nativeObject) if getattr(b, 'nativeObject', None) else None,
+            'key_is_a_target': body_key(b) in s['targets'],
+            'hit_mm': [hits.item(i).x * CM, hits.item(i).y * CM, hits.item(i).z * CM],
+        })
+    meshes = []
+    for key, m in s['targets'].items():
+        if not m['is_mesh']:
+            continue
+        pts = m['body'].calculateCollisionsWithRay(origin, d)
+        meshes.append({'body_name': m['name'], 'collisions': len(pts)})
+    boxes = []
+    for key, m in s['targets'].items():
+        try:
+            bb = m['body'].boundingBox
+            boxes.append({'name': m['name'],
+                          'min_mm': [bb.minPoint.x * CM, bb.minPoint.y * CM,
+                                     bb.minPoint.z * CM],
+                          'max_mm': [bb.maxPoint.x * CM, bb.maxPoint.y * CM,
+                                     bb.maxPoint.z * CM],
+                          'triangles': m['n_tri']})
+        except Exception:
+            boxes.append({'name': m['name'], 'min_mm': None})
+    return {'viewport_pt': [pt.x, pt.y],
+            'ray_origin_mm': [origin.x * CM, origin.y * CM, origin.z * CM],
+            'ray_dir': [d.x, d.y, d.z],
+            'boxes': boxes,
+            'targets': [{'name': m['name'], 'key': k[:24],
+                         'native_key': (body_key(m['body'].nativeObject)[:24]
+                                        if getattr(m['body'], 'nativeObject', None) else None)}
+                        for k, m in s['targets'].items()],
+            'brep_hits': brep, 'mesh_hits': meshes,
+            'hit_model': hit_model(app, s, origin, d) is not None}
+
+
+def dev_capture(app, job):
+    """Save the viewport to a PNG. The only way to check the overlay is really drawn."""
+    vp = app.activeViewport
+    path = job.get('path') or os.path.join(ADDIN_DIR, 'capture.png')
+    adsk.doEvents()
+    vp.refresh()
+    ok = vp.saveAsImageFile(path, int(job.get('width', 1100)),
+                            int(job.get('height', 800)))
+    cg = graphics_root(app)
+    groups = []
+    for gi in range(cg.count if cg else 0):
+        g = cg.item(gi)
+        ents = []
+        for ei in range(g.count):
+            e = g.item(ei)
+            ents.append({'type': e.objectType.split('::')[-1],
+                         'visible': e.isVisible, 'depth': e.depthPriority})
+        groups.append({'entities': ents, 'visible': g.isVisible})
+    s = session()
+    return {'saved': bool(ok), 'path': path,
+            'last_draw': getattr(state(), 'last_draw', None),
+            'graphics_groups': cg.count if cg else None, 'groups': groups,
+            'painted': painted_count(s) if s else None,
+            'has_fit': bool(s and s.get('fit'))}
+
+
+def dev_gfx_test(app, job):
+    """Minimal custom-graphics smoke test, step by step, to find where it dies."""
+    out = {}
+    cg = graphics_root(app)
+    out['root'] = cg is not None
+    while cg.count:
+        cg.item(0).deleteMe()
+    g = cg.add()
+    out['group'] = g is not None
+    out['group_count_after_add'] = cg.count
+
+    coords = adsk.fusion.CustomGraphicsCoordinates.create(
+        [0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 5.0, 5.0, 0.0])
+    out['coords'] = coords is not None
+    try:
+        lines = g.addLines(coords, [0, 1, 1, 2], False)
+        out['addLines'] = lines is not None
+    except Exception:
+        out['addLines_error'] = short_error(traceback.format_exc())
+    out['count_after_lines'] = g.count
+
+    try:
+        mesh = g.addMesh(coords, [0, 1, 2], [], [])
+        out['addMesh'] = mesh is not None
+        if mesh:
+            mesh.color = adsk.fusion.CustomGraphicsSolidColorEffect.create(
+                adsk.core.Color.create(255, 138, 0, 255))
+            out['colour_set'] = True
+            if job.get('depth'):
+                mesh.depthPriority = int(job['depth'])
+                out['depth_set'] = mesh.depthPriority
+    except Exception:
+        out['addMesh_error'] = short_error(traceback.format_exc())
+    if job.get('refresh_info'):
+        st = state()
+        if getattr(st, 'command', None):
+            _refresh_info(st.command.commandInputs, session())
+            out['refreshed_info'] = True
+    if job.get('big'):
+        # same shape of payload redraw builds: many triangles, offset coordinates
+        s = session()
+        if s:
+            _draw_painted(g, s)
+            out['big_painted'] = painted_count(s)
+    out['count_after_mesh'] = g.count
+    out['root_groups'] = cg.count
+    adsk.doEvents()
+    app.activeViewport.refresh()
+    return out
+
+
+def dev_samples(app, job):
+    """Where the marked samples actually are - the check that the brush marks the
+    region under it and nothing else."""
+    s = session()
+    if s is None:
+        return {'error': 'no command is open'}
+    from_mm = job.get('from_mm')
+    origin = tuple(v * MM for v in from_mm) if from_mm else None
+    worst = 0.0
+    n = 0
+    lo = [1e30] * 3
+    hi = [-1e30] * 3
+    for key, marks in s['samples'].items():
+        for mark in marks:
+            got = sample_position(s, key, mark)
+            if got is None:
+                continue
+            p = got[0]
+            n += 1
+            for k in range(3):
+                lo[k] = min(lo[k], p[k])
+                hi[k] = max(hi[k], p[k])
+            if origin:
+                worst = max(worst, math.dist(p, origin))
+    return {'samples': n,
+            'furthest_from_point_mm': worst * CM if origin else None,
+            'bbox_mm': None if not n else [[v * CM for v in lo], [v * CM for v in hi]],
+            'area_mm2': painted_area_mm2(s)}
+
+
+def dev_stroke(app, job):
+    """Simulate a real drag: dab, append graphics, no fit until the button lifts.
+
+    Walks exactly the path on_mouse takes, so the timings here are the ones the user
+    feels. Reports the worst dab as well as the mean, because a stroke that averages
+    well but stalls every so often still feels broken.
+    """
+    s = session()
+    if s is None:
+        return {'error': 'no command is open'}
+    vp = app.activeViewport
+    diameter = float(job.get('diameter', 5.0))
+    through = bool(job.get('through', False))
+    scope = job.get('scope', SCOPE_ALL)
+    times, cursor_times, draw_times, ring_times = [], [], [], []
+    for xyz in job.get('points', []):
+        p3 = adsk.core.Point3D.create(*[v * MM for v in xyz])
+        pt = vp.modelToViewSpace(p3)
+        if pt is None:
+            continue
+        t0 = time.perf_counter()
+        added = paint_at(app, s, pt, through, False, diameter, scope, vp)
+        ta = time.perf_counter()
+        if not job.get('nodraw'):
+            draw_added(app, s, added.get('added'))
+        t1 = time.perf_counter()
+        ring = _brush_ring(vp, pt, s, diameter)
+        tb = time.perf_counter()
+        if not job.get('nodraw'):
+            draw_cursor(app, s, ring)
+        t2 = time.perf_counter()
+        times.append((ta - t0) * 1000.0)
+        draw_times.append((t1 - ta) * 1000.0)
+        ring_times.append((tb - t1) * 1000.0)
+        cursor_times.append((t2 - tb) * 1000.0)
+    t0 = time.perf_counter()
+    draw_added(app, s, None, force=True)
+    run_fit(s)
+    st = state()
+    if getattr(st, 'command', None):
+        _refresh_info(st.command.commandInputs, s)
+    redraw(app, s)
+    end_ms = (time.perf_counter() - t0) * 1000.0
+
+    def stats(v):
+        return None if not v else {'mean': round(sum(v) / len(v), 2),
+                                   'worst': round(max(v), 2)}
+    return {'dabs': len(times), 'samples': painted_count(s),
+            'paint_ms': stats(times), 'draw_paint_ms': stats(draw_times),
+            'ray_ms': stats(ring_times), 'draw_cursor_ms': stats(cursor_times),
+            'stroke_end_ms': round(end_ms, 1),
+            'fit': None if not s.get('fit') else
+                   {'radius_mm': s['fit'].get('radius', 0) * CM,
+                    'rms_mm': s['fit']['rms'] * CM}}
+
+
+def dev_probe_outputs(app, job):
+    """Can a parametric design get a construction plane WITHOUT leaving a body?
+
+    Two candidates, both previously assumed to fail and never actually tried:
+      A. setByPlane inside a BaseFeature edit - a base feature is a direct-modelling
+         context, so the direct-only restriction might not apply in there.
+      B. build the helper body, derive the plane from its face, then delete the body
+         and see whether the plane survives.
+    """
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    root = design.rootComponent
+    out = {'parametric': is_parametric(design)}
+    plane = adsk.core.Plane.create(adsk.core.Point3D.create(0.0, 0.0, 3.0),
+                                   adsk.core.Vector3D.create(0.0, 0.3, 0.95))
+
+    # A - inside a base feature edit
+    try:
+        base = root.features.baseFeatures.add()
+        base.startEdit()
+        try:
+            ip = root.constructionPlanes.createInput()
+            ok = ip.setByPlane(plane)
+            out['A_setByPlane_accepted'] = bool(ok)
+            cp = root.constructionPlanes.add(ip) if ok else None
+            out['A_plane_created'] = cp is not None
+        finally:
+            base.finishEdit()
+        cp = None
+        if out.get('A_plane_created'):
+            cp = root.constructionPlanes.item(root.constructionPlanes.count - 1)
+            out['A_still_valid_after_edit'] = bool(cp and cp.isValid)
+        # does it survive removing the (now empty) base feature it was made inside?
+        try:
+            base.deleteMe()
+            out['A_base_deleted'] = True
+        except Exception:
+            out['A_base_deleted'] = False
+        try:
+            out['A_plane_survives_base_delete'] = bool(cp and cp.isValid)
+        except Exception:
+            out['A_plane_survives_base_delete'] = False
+        # and the same question for a construction AXIS
+        base2 = root.features.baseFeatures.add()
+        base2.startEdit()
+        try:
+            line = adsk.core.InfiniteLine3D.create(
+                adsk.core.Point3D.create(0.0, 0.0, 1.0),
+                adsk.core.Vector3D.create(0.0, 0.6, 0.8))
+            ai = root.constructionAxes.createInput()
+            ok2 = ai.setByLine(line)
+            out['A_setByLine_accepted'] = bool(ok2)
+            ax = root.constructionAxes.add(ai) if ok2 else None
+            out['A_axis_created'] = ax is not None
+        finally:
+            base2.finishEdit()
+        try:
+            base2.deleteMe()
+            out['A_axis_survives_base_delete'] = bool(ax and ax.isValid)
+        except Exception:
+            out['A_axis_survives_base_delete'] = False
+        try:
+            if ax and ax.isValid:
+                ax.deleteMe()
+            if cp and cp.isValid:
+                cp.deleteMe()
+        except Exception:
+            pass
+    except Exception:
+        out['A_error'] = short_error(traceback.format_exc())
+
+    # B - derive from a helper body, then delete the body
+    try:
+        tbm = adsk.fusion.TemporaryBRepManager.get()
+        pts = [adsk.core.Point3D.create(x, y, 3.0)
+               for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        lines = [adsk.core.Line3D.create(pts[i], pts[(i + 1) % 4]) for i in range(4)]
+        wire, _ = tbm.createWireFromCurves(lines, False)
+        face_body = tbm.createFaceFromPlanarWires([wire])
+        base = root.features.baseFeatures.add()
+        base.startEdit()
+        try:
+            body = root.bRepBodies.add(face_body, base)
+        finally:
+            base.finishEdit()
+        face = _first_face(body, adsk.core.Plane.classType())
+        ip = root.constructionPlanes.createInput()
+        ok = ip.setByOffset(face, adsk.core.ValueInput.createByReal(0.0))
+        cp = root.constructionPlanes.add(ip) if ok else None
+        out['B_plane_created'] = cp is not None
+        if cp:
+            try:
+                base.deleteMe()               # take the helper body away
+                out['B_body_deleted'] = True
+            except Exception:
+                out['B_body_deleted'] = False
+            try:
+                out['B_plane_survives'] = bool(cp.isValid)
+                out['B_planes_left'] = root.constructionPlanes.count
+            except Exception:
+                out['B_plane_survives'] = False
+            try:
+                if cp.isValid:
+                    cp.deleteMe()
+            except Exception:
+                pass
+    except Exception:
+        out['B_error'] = short_error(traceback.format_exc())
+    return out
+
+
+def dev_glass(app, job):
+    """Build the glass appearance and report what came back."""
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    ap = glass_appearance(app, design)
+    out = {'created': ap is not None, 'name': ap.name if ap else None,
+           'in_design': [design.appearances.item(i).name
+                         for i in range(design.appearances.count)]}
+    if ap:
+        props = []
+        for i in range(ap.appearanceProperties.count):
+            pr = ap.appearanceProperties.item(i)
+            v = None
+            try:
+                v = pr.value
+                v = [v.red, v.green, v.blue, v.opacity]
+            except Exception:
+                pass
+            props.append((pr.name, v))
+        out['properties'] = props
+    if job.get('apply_to'):
+        root = design.rootComponent
+        for b in root.bRepBodies:
+            if b.name == job['apply_to']:
+                try:
+                    b.appearance = ap
+                    out['applied'] = True
+                    out['now'] = b.appearance.name if b.appearance else None
+                except Exception:
+                    out['apply_error'] = short_error(traceback.format_exc())
+    return out
+
+
+def dev_inventory(app, job):
+    """What is actually in the document: bodies (with their appearance), construction
+    geometry, and timeline features. The check that no stray surface is left behind."""
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    root = design.rootComponent
+    bodies = []
+    for b in list(root.bRepBodies) + list(root.meshBodies):
+        item = {'name': b.name, 'type': b.objectType.split('::')[-1]}
+        try:
+            item['solid'] = b.isSolid
+        except Exception:
+            pass
+        try:
+            item['appearance'] = b.appearance.name if b.appearance else None
+        except Exception:
+            item['appearance'] = '<none>'
+        try:
+            item['opacity'] = b.opacity
+        except Exception:
+            pass
+        try:
+            bb = b.boundingBox
+            item['size_mm'] = [round((bb.maxPoint.x - bb.minPoint.x) * CM, 4),
+                               round((bb.maxPoint.y - bb.minPoint.y) * CM, 4),
+                               round((bb.maxPoint.z - bb.minPoint.z) * CM, 4)]
+        except Exception:
+            pass
+        bodies.append(item)
+    return {
+        'bodies': bodies,
+        'planes': [root.constructionPlanes.item(i).name
+                   for i in range(root.constructionPlanes.count)],
+        'axes': [root.constructionAxes.item(i).name
+                 for i in range(root.constructionAxes.count)],
+        'timeline': None if not design.timeline else
+                    [design.timeline.item(i).name for i in range(design.timeline.count)],
+    }
+
+
+def dev_probe_appearance(app, job):
+    """Find a glass appearance and dump the properties we need to set on it."""
+    out = {'libraries': []}
+    want = (job.get('match') or 'glass').lower()
+    hits = []
+    for i in range(app.materialLibraries.count):
+        lib = app.materialLibraries.item(i)
+        try:
+            n = lib.appearances.count
+        except Exception:
+            continue
+        out['libraries'].append({'name': lib.name, 'appearances': n})
+        for j in range(n):
+            ap = lib.appearances.item(j)
+            if want in ap.name.lower():
+                hits.append({'lib': lib.name, 'name': ap.name, 'id': ap.id})
+    out['matches'] = hits[:40]
+    out['match_count'] = len(hits)
+
+    pick = job.get('pick')
+    if pick:
+        for i in range(app.materialLibraries.count):
+            lib = app.materialLibraries.item(i)
+            for j in range(lib.appearances.count):
+                ap = lib.appearances.item(j)
+                if ap.name == pick:
+                    props = []
+                    for k in range(ap.appearanceProperties.count):
+                        pr = ap.appearanceProperties.item(k)
+                        item = {'name': pr.name, 'id': pr.id,
+                                'type': pr.objectType.split('::')[-1]}
+                        try:
+                            item['value'] = pr.value
+                        except Exception:
+                            pass
+                        try:
+                            c = pr.value
+                            item['value'] = [c.red, c.green, c.blue, c.opacity]
+                        except Exception:
+                            pass
+                        props.append(item)
+                    out['picked'] = {'lib': lib.name, 'name': ap.name,
+                                     'properties': props}
+                    return out
+    return out
+
+
+def dev_camera(app, job):
+    """Point the camera at a known direction so a scripted stroke is repeatable."""
+    vp = app.activeViewport
+    cam = vp.camera
+    if job.get('eye'):
+        cam.eye = adsk.core.Point3D.create(*[v * MM for v in job['eye']])
+    if job.get('target'):
+        cam.target = adsk.core.Point3D.create(*[v * MM for v in job['target']])
+    if job.get('up'):
+        cam.upVector = adsk.core.Vector3D.create(*job['up'])
+    cam.isSmoothTransition = False
+    vp.camera = cam
+    if job.get('fit', False):
+        vp.fit()
+    adsk.doEvents()
+    vp.refresh()
+    cam = vp.camera
+    return {'eye_mm': [cam.eye.x * CM, cam.eye.y * CM, cam.eye.z * CM],
+            'target_mm': [cam.target.x * CM, cam.target.y * CM, cam.target.z * CM],
+            'type': cam.cameraType, 'viewport': [vp.width, vp.height]}
+
+
+def dev_paint_all(app, job):
+    """Paint every triangle of a body outright - the fit-quality test that does not
+    depend on where the camera happens to be."""
+    s = session()
+    if s is None:
+        return {'error': 'no command is open'}
+    ensure_targets(app, s)
+    name = job.get('body')
+    hits = 0
+    for key, mesh in s['targets'].items():
+        if name and mesh['name'] != name:
+            continue
+        # One sample at the centre of every triangle, on that triangle's own lattice,
+        # so the whole body is marked without depending on the camera.
+        marks = s['samples'].setdefault(key, set())
+        for t in range(mesh['n_tri']):
+            fr = tri_frame(s, key, t)
+            if fr is None:
+                continue
+            _o, _e1, _e2, _n, _corners, longest = fr
+            marks.add((t, step_bucket(longest, longest), 0, 0))   # (0,0) = centroid
+            hits += 1
+        s['locked'] = key
+    run_fit(s)
+    # REFRESH THE DIALOG FIRST, THEN DRAW.
+    # Writing to a command input makes Fusion re-render the command, and that wipes
+    # every custom graphics group in the document. Drawing afterwards is the whole
+    # difference between an overlay you can see and an empty group. on_mouse already
+    # does it in this order; these dev commands must match it or they test a
+    # different code path from the one the mouse takes.
+    st = state()
+    if getattr(st, 'command', None):
+        _refresh_info(st.command.commandInputs, s)
+    redraw(app, s)
+    return {'painted': hits, 'fit': _fit_json(s), 'error': s.get('fit_error')}
+
+
+def _fit_json(s):
+    f = s.get('fit')
+    if not f:
+        return None
+    out = {}
+    for k, v in f.items():
+        if isinstance(v, tuple):
+            out[k] = list(v)
+        else:
+            out[k] = v
+    for k in ('radius', 'rms', 'max_dev', 'length'):
+        if k in out:
+            out[k + '_mm'] = out[k] * CM
+    if 'radius' in out:
+        out['diameter_mm'] = out['radius'] * 2 * CM
+    return out
+
+
+def dev_mouse_log(app, job):
+    st = state()
+    return {'events': dict(st.mouse_seen), 'session': st.session is not None}
+
+
+def dev_read(app, job):
+    st = state()
+    cmd = getattr(st, 'command', None)
+    if cmd is None:
+        return {'error': 'no command open'}
+    out = {}
+    for i in range(cmd.commandInputs.count):
+        ci = cmd.commandInputs.item(i)
+        try:
+            if hasattr(ci, 'selectedItem') and ci.selectedItem:
+                out[ci.id] = ci.selectedItem.name
+            elif hasattr(ci, 'formattedText'):
+                out[ci.id] = ci.formattedText
+            else:
+                out[ci.id] = ci.value
+        except Exception:
+            out[ci.id] = '<unreadable>'
+    return out
+
+
+def dev_set(app, job):
+    st = state()
+    cmd = getattr(st, 'command', None)
+    if cmd is None:
+        return {'error': 'no command open'}
+    inputs = cmd.commandInputs
+    for cid, val in (job.get('values') or {}).items():
+        ci = inputs.itemById(cid)
+        if ci is None:
+            continue
+        if hasattr(ci, 'listItems') and isinstance(val, str):
+            for i in range(ci.listItems.count):
+                item = ci.listItems.item(i)
+                item.isSelected = (item.name == val)
+        else:
+            ci.value = val
+    return dev_read(app, job)
+
+
+def dev_ok(app, job):
+    st = state()
+    cmd = getattr(st, 'command', None)
+    if cmd is None:
+        return {'error': 'no command open'}
+    cmd.doExecute(False)
+    adsk.doEvents()
+    return {'executed': True}
+
+
+def dev_clear(app, job):
+    s = session()
+    if s:
+        clear_paint(s)
+        redraw(app, s)
+    return {'cleared': True}
+
+
+def dev_make_test(app, job):
+    """A scratch document with the awkward cases: a cylinder, a plane, a cylinder
+    inside a moved component (assembly coordinates), and a mesh copy of one."""
+    doc = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    root = design.rootComponent
+    tbm = adsk.fusion.TemporaryBRepManager.get()
+    parametric = is_parametric(design)
+
+    def place(temp, name):
+        if parametric:
+            base = root.features.baseFeatures.add()
+            base.startEdit()
+            try:
+                b = root.bRepBodies.add(temp, base)
+                b.name = name      # inside the edit; a rename after finishEdit is lost
+            finally:
+                base.finishEdit()
+        else:
+            b = root.bRepBodies.add(temp)
+            b.name = name
+        return b
+
+    made = []
+    cyl = tbm.createCylinderOrCone(adsk.core.Point3D.create(0, 0, 0), 1.234,
+                                   adsk.core.Point3D.create(0, 0, 4.0), 1.234)
+    made.append(place(cyl, 'Cyl r12.34mm').name)
+    box = tbm.createBox(adsk.core.OrientedBoundingBox3D.create(
+        adsk.core.Point3D.create(6.0, 0, 1.0), adsk.core.Vector3D.create(1, 0, 0),
+        adsk.core.Vector3D.create(0, 1, 0), 4.0, 4.0, 2.0))
+    made.append(place(box, 'Box 40x40x20mm').name)
+
+    shift = adsk.core.Matrix3D.create()
+    shift.translation = adsk.core.Vector3D.create(-8.0, 3.0, 0.0)
+    occ = root.occurrences.addNewComponent(shift)   # transform AT CREATION: assigning
+    sub = occ.component                             # occ.transform later needs a
+                                                    # snapshot and quietly no-ops
+    cyl2 = tbm.createCylinderOrCone(adsk.core.Point3D.create(0, 0, 0), 0.77,
+                                    adsk.core.Point3D.create(0, 0, 3.0), 0.77)
+    if parametric:
+        base = sub.features.baseFeatures.add()
+        base.startEdit()
+        try:
+            b = sub.bRepBodies.add(cyl2, base)
+            b.name = 'Cyl r7.7mm in moved comp'
+        finally:
+            base.finishEdit()
+    else:
+        b = sub.bRepBodies.add(cyl2)
+        b.name = 'Cyl r7.7mm in moved comp'
+    made.append(b.name)
+    try:
+        design.snapshots.add()
+    except Exception:
+        pass
+
+    app.activeViewport.fit()
+    adsk.doEvents()
+    return {'doc': doc.name, 'bodies': made, 'parametric': parametric}
+
+
+def dev_outputs(app, job):
+    s = session()
+    if s is None or not s.get('fit'):
+        return {'error': 'nothing fitted'}
+    made = create_outputs(app, s, job.get('output', OUT_BOTH))
+    return {'made': made}
+
+
+DEV_COMMANDS = {
+    'ping': dev_ping,
+    'env': dev_env,
+    'ray': dev_ray,
+    'open': dev_open,
+    'paint': dev_paint,
+    'paint_all': dev_paint_all,
+    'paint_world': dev_paint_world,
+    'camera': dev_camera,
+    'pick_raw': dev_pick_raw,
+    'samples': dev_samples,
+    'stroke': dev_stroke,
+    'probe_outputs': dev_probe_outputs,
+    'probe_appearance': dev_probe_appearance,
+    'inventory': dev_inventory,
+    'glass': dev_glass,
+    'capture': dev_capture,
+    'gfx_test': dev_gfx_test,
+    'mouse_log': dev_mouse_log,
+    'read': dev_read,
+    'set': dev_set,
+    'ok': dev_ok,
+    'clear': dev_clear,
+    'make_test': dev_make_test,
+    'outputs': dev_outputs,
+}
