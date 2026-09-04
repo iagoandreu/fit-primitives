@@ -130,9 +130,12 @@ the radius changes.
 
 Everything it makes is named **`Fit_Cylinder_<body>`** or **`Fit_Plane_<body>`**,
 after the body the patch was painted on — the construction geometry and the body
-alike. Created bodies get a **glass appearance** (a local copy of *Glass (Bronze)*,
-tinted 0/238/250 at roughness 1.0, transparent distance 30, IOR 1.52) so a fitted
-cylinder reads as a check against the part rather than hiding it.
+alike. Created bodies get a **glass appearance** — a local copy of *Glass (Bronze)*,
+tinted 0/238/250 at roughness 1.0, transparent distance 30, IOR 1.52 — plus an
+explicit `opacity = 0.5`. Both are needed: the appearance alone renders close to
+opaque in the shaded viewport, and a fitted cylinder sits exactly on the surface it
+came from, so without real transparency it hides the very thing you are checking it
+against.
 
 **Asking for construction geometry creates construction geometry and nothing else.**
 That is worth stating because Fusion makes it awkward: construction geometry built
