@@ -232,7 +232,7 @@ py -3.10 tools/fp.py mouse_log                       # did Fusion deliver mouse 
 `tools/livetest.py` runs the whole acceptance suite against a live Fusion: it builds
 a scratch document of known geometry, aims the camera, paints through the real
 unproject → ray → hit → brush path, and checks the fitted numbers against the truth.
-28 checks.
+39 checks.
 
 Off by default. Nothing in normal operation depends on it.
 
