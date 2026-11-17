@@ -1,8 +1,7 @@
 # Fit Primitives
 
 Two Fusion 360 commands, **Fit Cylinder** and **Fit Plane**, that fit a primitive to
-a patch of surface you **paint with a brush** — the 3-matic *Mark* + *Fit* workflow,
-in Fusion.
+a patch of surface you **paint with a brush**: mark a region, then fit to it.
 
 Fusion can already tell you the radius of a face it knows is a cylinder. This is for
 the other case: a scan, an STL, a mesh from segmentation, a face that is only
@@ -13,13 +12,145 @@ surface deviates from it**.
 Works on **mesh bodies and solids alike** — both are fitted through their display
 mesh, so a marked patch can cross face boundaries without caring where they are.
 
+## How to use
+
+### Where the buttons are
+
+Design workspace > **Solid** tab > **INSPECT** panel > **Fit Cylinder** and
+**Fit Plane**.
+
+### Before you start
+
+- You need a **visible** body to paint on: a mesh body (STL, scan, segmentation)
+  or a solid or surface body. Hidden bodies, and hidden components, cannot be
+  painted.
+- Bodies this tool created earlier cannot be painted (they are skipped on
+  purpose, see *Known limits*).
+- Nothing else is needed. The add-in runs on Fusion's own Python, standard
+  library only. No external Python, no packages.
+
+### Step by step
+
+1. Click **Fit Cylinder** or **Fit Plane**.
+2. Set the brush:
+
+   | Input | Default (first use) | Unit | What it does |
+   |---|---|---|---|
+   | **Paint on** | The body I paint first | - | *The body I paint first*: the first body you touch is locked, and the rest of the patch stays on it however far you drag. *All visible bodies*: paint across several bodies. |
+   | **Brush diameter** | 5 | mm | Brush size, in mm of model, so it does not change with zoom. The white ring on the surface is the brush. |
+   | **Paint through the part** | off | - | Off: a dab marks only the surface facing you (it will not reach the far wall of a tube). On: the dab is a sphere that marks everything inside it, far side included. |
+
+3. Paint on the surface with the mouse:
+
+   | Do this | Effect |
+   |---|---|
+   | drag with the left mouse button | paint |
+   | hold **Shift** while painting | flips **Paint through the part** while held |
+   | hold **Ctrl** while painting | erase |
+   | press `[` / `]` | shrink / grow the brush by a factor of 1.3 |
+   | click **Clear painted area** | remove the whole patch and start again (also unlocks the body) |
+
+   The painted patch is shown in orange. When you release the mouse button the
+   fit runs once, the report in the dialog updates, and the fitted primitive is
+   drawn in green.
+4. **Fit Cylinder only: Cylinder diameter** (mm). Greyed out until there is a
+   fit. After every stroke it is refilled with the fitted diameter. Type over it
+   to build a nominal size instead (for example a round drill size); the report
+   then shows how far the painted surface is from that size.
+5. **Create** - what to make when you click Create:
+
+   | Option | Makes |
+   |---|---|
+   | Construction geometry | a construction axis (cylinder) or a construction plane (plane) |
+   | A body | a solid cylinder, or a flat surface patch for a plane |
+   | Both | both of the above |
+   | Nothing, just measure | nothing; you only read the numbers |
+
+   Defaults: **Fit Cylinder** uses *Both*, **Fit Plane** uses *Construction
+   geometry*. Each command remembers its own choice.
+6. **Keep the painted area visible after OK** (default off): leaves the orange
+   patch on screen after you click Create.
+7. Click **Create**. It is greyed out until there is a fit. Starting another
+   command instead cancels this one and creates nothing.
+
+Paint on, brush diameter, paint through, keep painted area and the Create choice
+are remembered for next time (saved when you click Create).
+
+### What you get
+
+- Everything is named **`Fit_Cylinder_<body>`** or **`Fit_Plane_<body>`**, after
+  the body you painted on.
+- **Construction axis**: an infinite axis along the fitted cylinder axis.
+  **Construction plane**: the fitted plane.
+- **Cylinder body**: a solid cylinder at the **Cylinder diameter**, on the fitted
+  axis, as long as the painted length plus a small margin at each end.
+  **Plane body**: a flat rectangular surface patch covering the painted extent.
+- Bodies get a translucent glass appearance (`Fit Primitives Glass`, a local
+  copy of Glass (Bronze)) and opacity 0.5, so you can see the surface through
+  them.
+- All outputs go into the **root component**.
+- In a parametric design each output is made inside a **Base Feature** in the
+  timeline. Keep that base feature: deleting it deletes the construction
+  geometry with it.
+- A one-line summary of what was made is written to the **Text Commands**
+  window.
+
+### Checking the result
+
+The dialog shows, after each stroke:
+
+- the number of samples painted and the approximate painted area (mm2), and the
+  body it is on;
+- **Fit Cylinder**: diameter and radius (mm), axis direction, a point on the axis
+  (mm), painted length (mm) and sweep (degrees of circumference painted);
+- **Fit Plane**: normal, a point on the plane (mm), patch size (mm x mm);
+- **Deviation**: rms and worst distance (mm) of the painted surface from the
+  fitted primitive;
+- if you typed a nominal diameter: *Creating at ... mm* with the rms and worst
+  deviation against that size.
+
+Warnings:
+
+- *Only N deg of the circumference is painted*: below 45 degrees the radius is
+  weakly defined. Paint further round.
+- *Not drawing this fit*: below 6 degrees of arc, or a nearly flat patch with a
+  huge radius. The number is meaningless.
+
+Look at the worst deviation, not only the diameter. It tells you whether the
+surface you painted really is a cylinder or a plane. On a solid (BRep) body the
+fit runs on Fusion's display tessellation and reads a little small (about 0.15 %
+on the test cylinders); for a face Fusion already knows is a cylinder, use
+**Measure** for the exact value.
+
+### Where it fits
+
+Use it on scanned or segmented bone: fit a cylinder to a bore, a canal or a pin
+track to get its axis and diameter, or fit a plane to a flat seat or a cut
+surface. The construction axis or plane then drives the guide or plate design,
+for example as the axis of **Cylinder from Axis**.
+
+### Known limits
+
+- If the report says *Not drawing this fit*, do not click Create with a body
+  output: the cylinder is still built, with that unreliable radius.
+- Outputs always go into the root component, whatever component the painted
+  body is in.
+- Bodies this tool created are tagged and excluded from painting, so you cannot
+  paint on a fitted cylinder to refine it.
+- The painted area is approximate (lattice cells overlap a little along shared
+  triangle edges); the fit itself uses only the samples inside the brush.
+- With **Paint through the part** off, only triangles facing you are marked. On
+  (or with Shift held), a dab marks everything inside the brush sphere, so on a
+  thin part it marks both walls at once - check the patch before you trust the
+  fit.
+
 ## Install
 
 1. Clone or copy this folder anywhere.
 2. Run `powershell -File install.ps1`. It copies the add-in into
    `%APPDATA%\Autodesk\Autodesk Fusion 360\API\AddIns\FitPrimitives`.
 3. In Fusion: **Utilities → ADD-INS → Scripts and Add-Ins → Add-Ins** →
-   `Fit Primitives` → tick **Run on Startup** → **Run**.
+   `FitPrimitives` → tick **Run on Startup** → **Run**.
 4. Two buttons appear in **Inspect**.
 
 No dependencies. It runs on Fusion's bundled Python, stdlib only.
