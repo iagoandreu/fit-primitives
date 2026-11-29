@@ -9,7 +9,7 @@ New-Item -ItemType Directory -Force -Path $dst | Out-Null
 $cache = Join-Path $dst '__pycache__'
 if (Test-Path -LiteralPath $cache) { Remove-Item -LiteralPath $cache -Recurse -Force }
 
-foreach ($f in @('FitPrimitives.py', 'fp_core.py', 'fp_fit.py', 'FitPrimitives.manifest')) {
+foreach ($f in @('psd_tab.py', 'FitPrimitives.py', 'fp_core.py', 'fp_fit.py', 'FitPrimitives.manifest')) {
     Copy-Item -LiteralPath (Join-Path $src $f) -Destination $dst -Force
 }
 # Copy-Item -Recurse into a directory that ALREADY holds one of the same name

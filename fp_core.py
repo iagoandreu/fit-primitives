@@ -1913,7 +1913,7 @@ def on_destroy(app, cmd=None):
 # installation
 # --------------------------------------------------------------------------- #
 
-def install(app, ui, created_handler_factory):
+def _install_native(app, ui, created_handler_factory):
     placed = []
     for cmd_id, name in CMD_NAMES.items():
         old = ui.commandDefinitions.itemById(cmd_id)
@@ -1945,13 +1945,22 @@ def _place(ui, cmd_def):
         for panel_id in group:
             panel = ui.allToolbarPanels.itemById(panel_id)
             if panel:
+                old = panel.controls.itemById(cmd_def.id)
+                if old:
+                    old.deleteMe()
                 panel.controls.addCommand(cmd_def)
                 return panel_id
     return None
 
 
-def uninstall(ui):
+def _uninstall_native(ui):
     for cmd_id in CMD_NAMES:
+        for group in PANEL_GROUPS:
+            for panel_id in group:
+                panel = ui.allToolbarPanels.itemById(panel_id)
+                c = panel.controls.itemById(cmd_id) if panel else None
+                if c:
+                    c.deleteMe()
         cd = ui.commandDefinitions.itemById(cmd_id)
         if cd:
             cd.deleteMe()
@@ -2816,3 +2825,21 @@ DEV_COMMANDS = {
     'make_test': dev_make_test,
     'outputs': dev_outputs,
 }
+
+# --- PSD toolbar tab (psd_tab.py, shared by the suite) ----------------------------------- #
+
+PSD_ENTRIES = [(CMD_CYL, 'fit'), (CMD_PLANE, 'fit')]
+
+
+def install(*args):
+    res = _install_native(*args)
+    import psd_tab
+    psd_tab.adopt(args[1], PSD_ENTRIES)
+    return res
+
+
+def uninstall(ui):
+    import psd_tab
+    for cid, _g in PSD_ENTRIES:
+        psd_tab.unplace(ui, cid)
+    _uninstall_native(ui)
