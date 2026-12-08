@@ -253,38 +253,27 @@ def triangle_mesh(body):
 
 
 def build_mesh(body):
-    """Flatten a body into the arrays the brush works on. Centimetres throughout."""
+    """Flatten a body into the arrays the brush works on. Centimetres throughout.
+
+    Only what every dab needs is computed here - the triangle centroids - and it is
+    done as whole-list comprehensions, because this runs over every triangle of the
+    body: 680k on a segmented radius, where a per-triangle Python loop that also
+    built normals and areas took 1.9 s. Normals come from tri_frame, per triangle,
+    only for the triangles a brush actually reaches.
+    """
     tm = triangle_mesh(body)
     if tm is None or tm.triangleCount == 0:
         return None
     coords = tm.nodeCoordinatesAsDouble
     idx = tm.nodeIndices
-    n_tri = len(idx) // 3
-    cent = [0.0] * (n_tri * 3)
-    norm = [0.0] * (n_tri * 3)
-    area = [0.0] * n_tri
-    for t in range(n_tri):
-        a = idx[3 * t] * 3
-        b = idx[3 * t + 1] * 3
-        c = idx[3 * t + 2] * 3
-        ax, ay, az = coords[a], coords[a + 1], coords[a + 2]
-        bx, by, bz = coords[b], coords[b + 1], coords[b + 2]
-        cx, cy, cz = coords[c], coords[c + 1], coords[c + 2]
-        cent[3 * t] = (ax + bx + cx) / 3.0
-        cent[3 * t + 1] = (ay + by + cy) / 3.0
-        cent[3 * t + 2] = (az + bz + cz) / 3.0
-        ux, uy, uz = bx - ax, by - ay, bz - az
-        vx, vy, vz = cx - ax, cy - ay, cz - az
-        nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
-        ln = math.sqrt(nx * nx + ny * ny + nz * nz)
-        area[t] = 0.5 * ln
-        if ln > 1e-300:
-            norm[3 * t] = nx / ln
-            norm[3 * t + 1] = ny / ln
-            norm[3 * t + 2] = nz / ln
-    return {'body': body, 'name': body.name, 'coords': coords, 'idx': idx,
-            'n_tri': n_tri, 'centroids': cent, 'normals': norm, 'areas': area,
-            'is_mesh': _is_mesh_body(body)}
+    xs, ys, zs = coords[0::3], coords[1::3], coords[2::3]
+    ia, ib, ic = idx[0::3], idx[1::3], idx[2::3]
+    return {'body': body, 'name': body.name, 'is_mesh': _is_mesh_body(body),
+            'coords': coords, 'idx': idx, 'n_tri': len(idx) // 3,
+            'cx': [(xs[a] + xs[b] + xs[c]) / 3.0 for a, b, c in zip(ia, ib, ic)],
+            'cy': [(ys[a] + ys[b] + ys[c]) / 3.0 for a, b, c in zip(ia, ib, ic)],
+            'cz': [(zs[a] + zs[b] + zs[c]) / 3.0 for a, b, c in zip(ia, ib, ic)],
+            'grid': None, 'frames': {}}
 
 
 def _is_mesh_body(body):
@@ -294,10 +283,65 @@ def _is_mesh_body(body):
         return False
 
 
-def ensure_targets(app, s, only_body=None):
-    """Build (and cache) the meshes we are allowed to paint on.
+MESH_CACHE_SIZE = 4
 
-    The cache is dropped when the active document changes. Without that, bodies from
+
+def _mesh_stamp(body, tm):
+    """What has to match for a cached mesh to still describe this body."""
+    try:
+        bb = body.boundingBox
+        box = tuple(round(v, 7) for v in (bb.minPoint.x, bb.minPoint.y, bb.minPoint.z,
+                                          bb.maxPoint.x, bb.maxPoint.y, bb.maxPoint.z))
+    except Exception:
+        box = None
+    return (tm.triangleCount, box)
+
+
+def mesh_for(s, key):
+    """The arrays (and grid) of one target, built the first time it is painted.
+
+    Built lazily - only the body actually under the brush, never every visible body -
+    and kept in the reload-proof state across command runs, keyed by document and
+    body and checked against triangle count and bounding box. So the build is paid
+    once per body per Fusion session, not on the first dab of every Fit Cylinder.
+    """
+    m = s['targets'][key]
+    if 'idx' in m:
+        return m
+    body = m['body']
+    tm = triangle_mesh(body)
+    if tm is None or tm.triangleCount == 0:
+        return None
+    st = state()
+    cache = getattr(st, 'meshes', None)
+    if cache is None:
+        cache = st.meshes = {}
+    ckey = (s.get('doc'), key)
+    stamp = _mesh_stamp(body, tm)
+    hit = cache.get(ckey)
+    if hit is not None and hit[0] == stamp:
+        built = hit[1]
+        cache.pop(ckey)
+        cache[ckey] = hit                   # most recently used goes last
+    else:
+        built = build_mesh(body)
+        if built is None:
+            return None
+        cache.pop(ckey, None)
+        cache[ckey] = (stamp, built)
+        while len(cache) > MESH_CACHE_SIZE:
+            cache.pop(next(iter(cache)))
+    # share the heavy arrays, but keep THIS session's body proxy and name
+    for k in ('coords', 'idx', 'n_tri', 'cx', 'cy', 'cz', 'frames'):
+        m[k] = built[k]
+    m['_built'] = built
+    return m
+
+
+def ensure_targets(app, s, only_body=None):
+    """List the bodies we are allowed to paint on. Cheap: no mesh is read here.
+
+    The table is dropped when the active document changes. Without that, bodies from
     a document that is no longer open stay in the target table and the brush can
     paint onto geometry that is not on screen.
     """
@@ -318,9 +362,10 @@ def ensure_targets(app, s, only_body=None):
             continue
         if k in s['targets']:
             continue
-        m = build_mesh(b)
-        if m:
-            s['targets'][k] = m
+        try:
+            s['targets'][k] = {'body': b, 'name': b.name, 'is_mesh': _is_mesh_body(b)}
+        except Exception:
+            pass
     return s['targets']
 
 
@@ -328,13 +373,7 @@ def ensure_targets(app, s, only_body=None):
 # uniform grid, cell sized to the brush
 # --------------------------------------------------------------------------- #
 
-def cell_exponent(radius_cm):
-    """Bucket the cell size by powers of two so the grid is reused across small
-    brush changes instead of being rebuilt on every drag of the slider."""
-    return int(math.floor(math.log(max(radius_cm, 1e-6), 2.0)))
-
-
-MAX_CELLS_PER_TRIANGLE = 64
+GRID_CELL_CM = 0.2              # 2 mm, fixed: one grid per body serves every brush
 
 # The brush marks AREA, not triangles. Each triangle carries a lattice of sample
 # points in its own plane, and a dab marks the lattice points the brush disc
@@ -345,54 +384,49 @@ MAX_CELLS_PER_TRIANGLE = 64
 SAMPLES_ACROSS_RADIUS = 4.0
 
 
-def grid_for(s, key, radius_cm):
-    """Grid with cells about one brush radius across.
+def grid_for(s, key, radius_cm=None):
+    """Triangles bucketed by the cell of their CENTROID, built once per body.
 
-    Sizing the cell to the brush is what keeps a dab O(triangles painted) instead of
-    O(triangles in the body): a sphere of radius r touches at most 27 cells.
+    A triangle whose every point lies within one cell of its centroid goes in the
+    grid; a query then looks one cell further than the brush, and nothing it should
+    find can be missed. Triangles too big for that - a single facet across a whole
+    flat cut, the full-height side facets of a BRep cylinder - go in a separate list
+    that every query checks. The size test is the conservative bound
+    reach <= (2/3)(|AB| + |AC|) <= (4/3) max(|AB|, |AC|) from the centroid to any
+    vertex, which needs two edges instead of three distances.
 
-    A triangle is registered in EVERY cell its bounding box covers, not just the
-    cells of its centroid and corners. That matters more than it sounds: the display
-    mesh of a plain BRep cylinder has side facets spanning the whole height, so a
-    3 mm brush placed in the middle of a 40 mm facet is nowhere near the centroid or
-    any vertex, and a corner-based grid finds nothing at all. Triangles too large to
-    register that way - a single facet covering a whole flat face - go in a separate
-    list that every query checks, which keeps the memory bounded.
+    The cell no longer follows the brush. It used to, which rebuilt a 680k-triangle
+    grid (0.7 s) every time [ or ] crossed a power of two.
     """
-    exp = cell_exponent(radius_cm)
-    gkey = (key, exp)
-    cached = s['grids'].get(gkey)
-    if cached is not None:
-        return cached
-    cell = 2.0 ** exp
-    mesh = s['targets'][key]
+    mesh = mesh_for(s, key)
+    built = mesh['_built']
+    if built.get('grid') is not None:
+        return built['grid']
+    cell = GRID_CELL_CM
     inv = 1.0 / cell
+    coords, idx = mesh['coords'], mesh['idx']
+    xs, ys, zs = coords[0::3], coords[1::3], coords[2::3]
+    ia, ib, ic = idx[0::3], idx[1::3], idx[2::3]
+    e2 = [max((xs[b] - xs[a]) ** 2 + (ys[b] - ys[a]) ** 2 + (zs[b] - zs[a]) ** 2,
+              (xs[c] - xs[a]) ** 2 + (ys[c] - ys[a]) ** 2 + (zs[c] - zs[a]) ** 2)
+          for a, b, c in zip(ia, ib, ic)]
+    lim = cell * cell * (9.0 / 16.0)
+    fl = math.floor
+    keys = zip([fl(x * inv) for x in mesh['cx']], [fl(y * inv) for y in mesh['cy']],
+               [fl(z * inv) for z in mesh['cz']])
     cells = {}
     big = []
-    coords, idx = mesh['coords'], mesh['idx']
-    for t in range(mesh['n_tri']):
-        ax, ay, az = _node(coords, idx, t, 0)
-        bx, by, bz = _node(coords, idx, t, 1)
-        cx, cy, cz = _node(coords, idx, t, 2)
-        i0 = int(math.floor(min(ax, bx, cx) * inv))
-        i1 = int(math.floor(max(ax, bx, cx) * inv))
-        j0 = int(math.floor(min(ay, by, cy) * inv))
-        j1 = int(math.floor(max(ay, by, cy) * inv))
-        k0 = int(math.floor(min(az, bz, cz) * inv))
-        k1 = int(math.floor(max(az, bz, cz) * inv))
-        if (i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1) > MAX_CELLS_PER_TRIANGLE:
+    for t, (k, e) in enumerate(zip(keys, e2)):
+        if e > lim:
             big.append(t)
             continue
-        for i in range(i0, i1 + 1):
-            for j in range(j0, j1 + 1):
-                for k in range(k0, k1 + 1):
-                    bucket = cells.get((i, j, k))
-                    if bucket is None:
-                        cells[(i, j, k)] = [t]
-                    else:
-                        bucket.append(t)
+        bucket = cells.get(k)
+        if bucket is None:
+            cells[k] = [t]
+        else:
+            bucket.append(t)
     grid = {'cells': cells, 'big': big, 'cell': cell}
-    s['grids'][gkey] = grid
+    built['grid'] = grid
     return grid
 
 
@@ -456,43 +490,55 @@ def triangles_near(s, key, point, radius_cm):
 
     Testing the centroid instead is much cheaper and quietly wrong whenever a
     triangle is bigger than the brush: the brush lands in the middle of a facet and
-    selects nothing. The centroid test is kept only as an early accept.
+    selects nothing. The centroid test is kept as an early accept, and - because a
+    gridded triangle lies within one cell of its centroid - as an exact early reject.
     """
-    grid = grid_for(s, key, radius_cm)
-    cells, cell = grid['cells'], grid['cell']
+    grid = grid_for(s, key)
     mesh = s['targets'][key]
-    cent, coords, idx = mesh['centroids'], mesh['coords'], mesh['idx']
+    cells, cell = grid['cells'], grid['cell']
+    cxs, cys, czs = mesh['cx'], mesh['cy'], mesh['cz']
+    coords, idx = mesh['coords'], mesh['idx']
     inv = 1.0 / cell
     px, py, pz = point
     r2 = radius_cm * radius_cm
-    i0, i1 = int(math.floor((px - radius_cm) * inv)), int(math.floor((px + radius_cm) * inv))
-    j0, j1 = int(math.floor((py - radius_cm) * inv)), int(math.floor((py + radius_cm) * inv))
-    k0, k1 = int(math.floor((pz - radius_cm) * inv)), int(math.floor((pz + radius_cm) * inv))
+    reach = radius_cm + cell
+    reach2 = reach * reach
+    i0, i1 = int(math.floor((px - reach) * inv)), int(math.floor((px + reach) * inv))
+    j0, j1 = int(math.floor((py - reach) * inv)), int(math.floor((py + reach) * inv))
+    k0, k1 = int(math.floor((pz - reach) * inv)), int(math.floor((pz + reach) * inv))
 
-    candidates = set(grid['big'])
+    found = []
+
+    def exact(t):
+        a = idx[3 * t] * 3
+        b = idx[3 * t + 1] * 3
+        c = idx[3 * t + 2] * 3
+        return _pt_tri_dist2(px, py, pz,
+                             coords[a], coords[a + 1], coords[a + 2],
+                             coords[b], coords[b + 1], coords[b + 2],
+                             coords[c], coords[c + 1], coords[c + 2]) <= r2
+
     for i in range(i0, i1 + 1):
         for j in range(j0, j1 + 1):
             for k in range(k0, k1 + 1):
                 bucket = cells.get((i, j, k))
-                if bucket:
-                    candidates.update(bucket)
-
-    found = set()
-    for t in candidates:
-        dx = cent[3 * t] - px
-        dy = cent[3 * t + 1] - py
-        dz = cent[3 * t + 2] - pz
-        if dx * dx + dy * dy + dz * dz <= r2:
-            found.add(t)
-            continue
-        a = idx[3 * t] * 3
-        b = idx[3 * t + 1] * 3
-        c = idx[3 * t + 2] * 3
-        if _pt_tri_dist2(px, py, pz,
-                         coords[a], coords[a + 1], coords[a + 2],
-                         coords[b], coords[b + 1], coords[b + 2],
-                         coords[c], coords[c + 1], coords[c + 2]) <= r2:
-            found.add(t)
+                if not bucket:
+                    continue
+                for t in bucket:
+                    dx = cxs[t] - px
+                    dy = cys[t] - py
+                    dz = czs[t] - pz
+                    d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= r2:
+                        found.append(t)
+                    elif d2 <= reach2 and exact(t):
+                        found.append(t)
+    for t in grid['big']:
+        dx = cxs[t] - px
+        dy = cys[t] - py
+        dz = czs[t] - pz
+        if dx * dx + dy * dy + dz * dz <= r2 or exact(t):
+            found.append(t)
     return found
 
 
@@ -510,11 +556,11 @@ def tri_frame(s, key, t):
     narrower than the pitch is skipped entirely - measured: a 60 mm brush on a
     cylinder whose facets are 1.6 mm wide marked zero samples.
     """
-    frames = s['frames'].setdefault(key, {})
+    mesh = s['targets'][key]
+    frames = mesh['frames']
     if t in frames:
         return frames[t]
-    mesh = s['targets'][key]
-    coords, idx, norm = mesh['coords'], mesh['idx'], mesh['normals']
+    coords, idx = mesh['coords'], mesh['idx']
     a = idx[3 * t] * 3
     b = idx[3 * t + 1] * 3
     c = idx[3 * t + 2] * 3
@@ -523,7 +569,13 @@ def tri_frame(s, key, t):
     cx, cy, cz = coords[c], coords[c + 1], coords[c + 2]
     ex, ey, ez = bx - ax, by - ay, bz - az
     ln = math.sqrt(ex * ex + ey * ey + ez * ez)
-    nx, ny, nz = norm[3 * t], norm[3 * t + 1], norm[3 * t + 2]
+    fx, fy, fz = cx - ax, cy - ay, cz - az
+    nx, ny, nz = ey * fz - ez * fy, ez * fx - ex * fz, ex * fy - ey * fx
+    nl = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if nl > 1e-300:
+        nx, ny, nz = nx / nl, ny / nl, nz / nl
+    else:
+        nx = ny = nz = 0.0
     if ln < 1e-12 or (nx == 0.0 and ny == 0.0 and nz == 0.0):
         frames[t] = None            # degenerate sliver: nothing to sample
         return None
@@ -569,13 +621,116 @@ def _inside(u, v, corners):
     return not (neg and pos)
 
 
-def sample_triangle(s, key, t, point, radius_cm, marks, erase, touched=None):
+def _body_box(mesh):
+    """Axis-aligned box of a target's vertices, cached with the shared arrays."""
+    built = mesh['_built']
+    box = built.get('box')
+    if box is None:
+        c = mesh['coords']
+        xs, ys, zs = c[0::3], c[1::3], c[2::3]
+        box = built['box'] = ((min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs)))
+    return box
+
+
+def triangles_along(s, key, point, axis, radius_cm):
+    """Triangles the brush TUBE touches: every triangle within radius of the view ray.
+
+    This is what paint-through means. The surface brush is a sphere on the first hit,
+    which on any part thicker than the brush never reaches the far wall - it only
+    wraps a little further round the near side. Through, the brush is the screen
+    disc pushed along the ray, so the opposite wall of a cylinder gets exactly the
+    patch you see the ring over.
+
+    The line is clipped to the body's box, and only grid cells whose centre lies
+    within r + cell + half a cell diagonal of the line are opened: a gridded triangle
+    lies within one cell of its centroid, so nothing touching the tube is missed.
+    """
+    grid = grid_for(s, key)
+    mesh = s['targets'][key]
+    cells, cell = grid['cells'], grid['cell']
+    cxs, cys, czs = mesh['cx'], mesh['cy'], mesh['cz']
+    coords, idx = mesh['coords'], mesh['idx']
+    px, py, pz = point
+    dx, dy, dz = axis
+    r = radius_cm
+    lo, hi = _body_box(mesh)
+    # clip the line to the box grown by r (slab method)
+    t0, t1 = -1e30, 1e30
+    for p, d, a, b in ((px, dx, lo[0], hi[0]), (py, dy, lo[1], hi[1]), (pz, dz, lo[2], hi[2])):
+        a -= r
+        b += r
+        if abs(d) < 1e-15:
+            if p < a or p > b:
+                return []
+            continue
+        ta, tb = (a - p) / d, (b - p) / d
+        if ta > tb:
+            ta, tb = tb, ta
+        t0, t1 = max(t0, ta), min(t1, tb)
+    if t0 > t1:
+        return []
+    pad = r + 2.0 * cell
+    ax_, bx_ = px + dx * t0, px + dx * t1
+    ay_, by_ = py + dy * t0, py + dy * t1
+    az_, bz_ = pz + dz * t0, pz + dz * t1
+    inv = 1.0 / cell
+    i0, i1 = int(math.floor((min(ax_, bx_) - pad) * inv)), int(math.floor((max(ax_, bx_) + pad) * inv))
+    j0, j1 = int(math.floor((min(ay_, by_) - pad) * inv)), int(math.floor((max(ay_, by_) + pad) * inv))
+    k0, k1 = int(math.floor((min(az_, bz_) - pad) * inv)), int(math.floor((max(az_, bz_) + pad) * inv))
+    cell_reach = r + cell * 1.8661
+    cell_reach2 = cell_reach * cell_reach
+    r2 = r * r
+    tri_reach2 = (r + cell) * (r + cell)
+
+    def line_d2(x, y, z):
+        wx, wy, wz = x - px, y - py, z - pz
+        w = wx * dx + wy * dy + wz * dz
+        return wx * wx + wy * wy + wz * wz - w * w
+
+    def reaches(t, d2):
+        # the triangle's own reach from its centroid, not the cell bound: on a dense
+        # scan that cuts the candidates ~3x, and each one costs a lattice walk
+        cx, cy, cz = cxs[t], cys[t], czs[t]
+        far = 0.0
+        for v in idx[3 * t:3 * t + 3]:
+            v *= 3
+            ex, ey, ez = coords[v] - cx, coords[v + 1] - cy, coords[v + 2] - cz
+            far = max(far, ex * ex + ey * ey + ez * ez)
+        lim = r + math.sqrt(far)
+        return d2 <= lim * lim
+
+    found = []
+    for i in range(i0, i1 + 1):
+        x = (i + 0.5) * cell
+        for j in range(j0, j1 + 1):
+            y = (j + 0.5) * cell
+            for k in range(k0, k1 + 1):
+                bucket = cells.get((i, j, k))
+                if not bucket:
+                    continue
+                if line_d2(x, y, (k + 0.5) * cell) > cell_reach2:
+                    continue
+                for t in bucket:
+                    d2 = line_d2(cxs[t], cys[t], czs[t])
+                    if d2 <= r2 or (d2 <= tri_reach2 and reaches(t, d2)):
+                        found.append(t)
+    for t in grid['big']:
+        if reaches(t, line_d2(cxs[t], cys[t], czs[t])):
+            found.append(t)
+    return found
+
+
+def sample_triangle(s, key, t, point, radius_cm, marks, erase, touched=None, axis=None):
     """Mark (or unmark) the lattice points of triangle `t` that the brush covers.
 
     The brush is a sphere; its intersection with the triangle's plane is a disc of
     radius sqrt(r^2 - d^2), and only lattice points inside BOTH that disc and the
     triangle are marked. That is what makes this paint a region of surface rather
     than a list of triangles.
+
+    With `axis` (a unit view direction) the brush is instead the tube of radius r
+    along the line through `point`: its trace on the triangle's plane is an ellipse,
+    and a lattice point is marked when its distance to that line is <= r.
     """
     fr = tri_frame(s, key, t)
     if fr is None:
@@ -583,18 +738,27 @@ def sample_triangle(s, key, t, point, radius_cm, marks, erase, touched=None):
     (ox, oy, oz), e1, e2, n, corners, longest = fr
     wx, wy, wz = point[0] - ox, point[1] - oy, point[2] - oz
     d = wx * n[0] + wy * n[1] + wz * n[2]
+    u0 = wx * e1[0] + wy * e1[1] + wz * e1[2]
+    v0 = wx * e2[0] + wy * e2[1] + wz * e2[2]
+    if axis is not None:
+        return _sample_tube(t, corners, longest, u0, v0, d, n, e1, e2, axis,
+                            radius_cm, marks, erase, touched)
     if abs(d) >= radius_cm:
         return 0
     rho = math.sqrt(radius_cm * radius_cm - d * d)
-    u0 = wx * e1[0] + wy * e1[1] + wz * e1[2]
-    v0 = wx * e2[0] + wy * e2[1] + wz * e2[2]
 
     bucket = step_bucket(radius_cm, longest)
     step = 2.0 ** bucket
-    i0 = int(math.floor((u0 - rho) / step))
-    i1 = int(math.ceil((u0 + rho) / step))
-    j0 = int(math.floor((v0 - rho) / step))
-    j1 = int(math.ceil((v0 + rho) / step))
+    # The disc is clipped to the triangle's own bounding box before the walk. On a
+    # dense scan the brush disc is ~50 pitches across while each triangle is ~2, so
+    # walking the disc tested ~2500 lattice points per triangle to keep one or two -
+    # 150-400 ms a dab on a 680k-triangle radius. One pitch of padding each side
+    # keeps the result identical: _inside still decides every point.
+    (ua, va), (ub, vb), (uc, vc) = corners
+    i0 = max(int(math.floor((u0 - rho) / step)), int(math.floor(min(ua, ub, uc) / step)) - 1)
+    i1 = min(int(math.ceil((u0 + rho) / step)), int(math.ceil(max(ua, ub, uc) / step)) + 1)
+    j0 = max(int(math.floor((v0 - rho) / step)), int(math.floor(min(va, vb, vc) / step)) - 1)
+    j1 = min(int(math.ceil((v0 + rho) / step)), int(math.ceil(max(va, vb, vc) / step)) + 1)
     rho2 = rho * rho
     changed = 0
     for i in range(i0, i1 + 1):
@@ -606,6 +770,67 @@ def sample_triangle(s, key, t, point, radius_cm, marks, erase, touched=None):
             v = j * step
             dv = v - v0
             if du * du + dv * dv > rho2:
+                continue
+            if not _inside(u, v, corners):
+                continue
+            mark = (t, bucket, i, j)
+            if erase:
+                if mark in marks:
+                    marks.discard(mark)
+                    changed += 1
+                    if touched is not None:
+                        touched.append(mark)
+            elif mark not in marks:
+                marks.add(mark)
+                changed += 1
+                if touched is not None:
+                    touched.append(mark)
+    return changed
+
+
+def _sample_tube(t, corners, longest, u0, v0, h, n, e1, e2, axis, radius_cm, marks,
+                 erase, touched):
+    """sample_triangle for the through brush. Same lattice, same mark keys, so a
+    through stroke and a surface stroke paint and erase each other's samples.
+
+    In the triangle frame the brush point is (u0, v0, h). For a lattice point at
+    (u, v, 0), w = (u-u0) e1 + (v-v0) e2 - h n and its squared distance to the line
+    is |w|^2 - (w.axis)^2. The walk is clipped to the bounding box of the ellipse
+    (semi-axes r/|cos| and r) and to the triangle's own box.
+    """
+    a = axis[0] * e1[0] + axis[1] * e1[1] + axis[2] * e1[2]
+    b = axis[0] * e2[0] + axis[1] * e2[1] + axis[2] * e2[2]
+    c = axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2]
+    r = radius_cm
+    r2 = r * r
+    s2 = a * a + b * b
+    if s2 < 1e-24:                            # looking straight down the normal
+        uc, vc, hu, hv = u0, v0, r, r
+    else:
+        cc = max(abs(c), 1e-9)
+        uc = u0 - h * a / cc * (1.0 if c >= 0.0 else -1.0)
+        vc = v0 - h * b / cc * (1.0 if c >= 0.0 else -1.0)
+        big = r / cc                           # semi-axis along the projected axis
+        hu = math.sqrt((big * a) ** 2 + (r * b) ** 2) / math.sqrt(s2)
+        hv = math.sqrt((big * b) ** 2 + (r * a) ** 2) / math.sqrt(s2)
+    bucket = step_bucket(radius_cm, longest)
+    step = 2.0 ** bucket
+    (ua, va), (ub, vb), (uc_, vc_) = corners
+    i0 = max(int(math.floor((uc - hu) / step)), int(math.floor(min(ua, ub, uc_) / step)) - 1)
+    i1 = min(int(math.ceil((uc + hu) / step)), int(math.ceil(max(ua, ub, uc_) / step)) + 1)
+    j0 = max(int(math.floor((vc - hv) / step)), int(math.floor(min(va, vb, vc_) / step)) - 1)
+    j1 = min(int(math.ceil((vc + hv) / step)), int(math.ceil(max(va, vb, vc_) / step)) + 1)
+    hc = h * c
+    h2 = h * h
+    changed = 0
+    for i in range(i0, i1 + 1):
+        u = i * step
+        du = u - u0
+        for j in range(j0, j1 + 1):
+            v = j * step
+            dv = v - v0
+            wd = du * a + dv * b - hc
+            if du * du + dv * dv + h2 - wd * wd > r2:
                 continue
             if not _inside(u, v, corners):
                 continue
@@ -778,9 +1003,11 @@ def paint_at(app, s, pt2d, through, erase, diameter_mm, scope, viewport=None):
     """One dab. THE only path by which anything gets painted.
 
     through : False keeps the dab on the surface facing you - a triangle is taken
-              only if its normal opposes the ray. True paints everything inside the
-              brush sphere, so a dab goes clean through the far wall as well, which
-              is what 3-matic's mark-through does.
+              only if its normal opposes the ray. True paints everything within the
+              brush radius of the ray line - the screen disc pushed through the
+              part - so the far wall gets the patch the ring is over, whatever the
+              thickness. (It used to be the same sphere with the facing test off,
+              which never reached the far wall of anything thicker than the brush.)
     """
     vp = viewport or app.activeViewport
     ensure_targets(app, s)
@@ -802,15 +1029,20 @@ def paint_at(app, s, pt2d, through, erase, diameter_mm, scope, viewport=None):
 
     radius = diameter_mm * MM * 0.5
     dir_t = (direction.x, direction.y, direction.z)
+    dl = math.sqrt(dir_t[0] ** 2 + dir_t[1] ** 2 + dir_t[2] ** 2) or 1.0
+    axis = (dir_t[0] / dl, dir_t[1] / dl, dir_t[2] / dl) if through else None
     changed = 0
     added = {}
     erased = False
     for k in keys:
         if k not in s['targets']:
             continue
-        mesh = s['targets'][k]
-        norm = mesh['normals']
-        got = triangles_near(s, k, point, radius)
+        if mesh_for(s, k) is None:
+            continue
+        if through:
+            got = triangles_along(s, k, point, axis, radius)
+        else:
+            got = triangles_near(s, k, point, radius)
         if not got:
             continue
         marks = s['samples'].setdefault(k, set())
@@ -821,10 +1053,13 @@ def paint_at(app, s, pt2d, through, erase, diameter_mm, scope, viewport=None):
             if not through:
                 # facing test: the far wall of a closed body has its normal pointing
                 # away from the camera, so this is what keeps a dab on the near side
-                if (norm[3 * t] * dir_t[0] + norm[3 * t + 1] * dir_t[1]
-                        + norm[3 * t + 2] * dir_t[2]) >= 0.0:
+                fr = tri_frame(s, k, t)
+                if fr is None:
                     continue
-            changed += sample_triangle(s, k, t, point, radius, marks, erase, fresh)
+                n = fr[3]
+                if n[0] * dir_t[0] + n[1] * dir_t[1] + n[2] * dir_t[2] >= 0.0:
+                    continue
+            changed += sample_triangle(s, k, t, point, radius, marks, erase, fresh, axis)
         if fresh:
             if erase:
                 erased = True
@@ -1077,8 +1312,16 @@ def draw_added(app, s, added, force=False):
         return
     t0 = time.perf_counter()
     n = 0
-    for key, marks in pending.items():
-        n += _draw_marks(g, s, key, marks)
+    try:
+        for key, marks in pending.items():
+            n += _draw_marks(g, s, key, marks)
+    except Exception:
+        # g.count can still answer after Fusion has wiped the group, and addMesh then
+        # raises "deleted Object" - rebuild from scratch instead of losing the dab
+        st.pending = {}
+        st.g_overlay = None
+        draw_overlay(app, s)
+        return
     st.pending = {}
     st.last_flush = now
     st.last_draw = {'entities': g.count, 'appended': n,
@@ -1725,7 +1968,12 @@ def on_mouse(args, phase):
             # every custom graphics group, forcing a full overlay rebuild. Both are
             # done once, when the stroke ends.
             if added.get('erased'):
-                draw_overlay(app, s)        # erasing has to redraw from scratch
+                # Erasing has to redraw from scratch, and that costs as much as the
+                # whole patch - so at most every 100 ms. The stroke end redraws anyway.
+                now = time.perf_counter()
+                if now - getattr(st, 'last_erase_draw', 0.0) >= 0.1:
+                    draw_overlay(app, s)
+                    st.last_erase_draw = time.perf_counter()
             else:
                 draw_added(app, s, added.get('added'))
             draw_cursor(app, s, _brush_ring(args.viewport, pt, s, opts['diameter']))
@@ -2185,7 +2433,7 @@ def dev_pick_raw(app, job):
                                      bb.minPoint.z * CM],
                           'max_mm': [bb.maxPoint.x * CM, bb.maxPoint.y * CM,
                                      bb.maxPoint.z * CM],
-                          'triangles': m['n_tri']})
+                          'triangles': m.get('n_tri')})
         except Exception:
             boxes.append({'name': m['name'], 'min_mm': None})
     return {'viewport_pt': [pt.x, pt.y],
@@ -2625,6 +2873,8 @@ def dev_paint_all(app, job):
     for key, mesh in s['targets'].items():
         if name and mesh['name'] != name:
             continue
+        if mesh_for(s, key) is None:
+            continue
         # One sample at the centre of every triangle, on that triangle's own lattice,
         # so the whole body is marked without depending on the camera.
         marks = s['samples'].setdefault(key, set())
@@ -2799,7 +3049,166 @@ def dev_outputs(app, job):
     return {'made': made}
 
 
+def dev_profile(app, job):
+    """Time every stage of painting on the OPEN document without touching it.
+
+    Uses a private session (never stored in state(), so an open dialog is not
+    disturbed) and draws into its own custom graphics group, deleted before return.
+    """
+    T = {}
+
+    def tick(name, t0):
+        T[name] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    t0 = time.perf_counter()
+    importlib.reload(sys.modules[__name__])
+    tick('reload_core', t0)
+
+    s = {'kind': 'cylinder', 'targets': {}, 'samples': {}, 'frames': {}, 'locked': None,
+         'grids': {}, 'fit': None, 'fit_error': None, 'ray_mode': None, 'dabs': 0,
+         'last_dab': None, 'doc': app.activeDocument.name}
+    t0 = time.perf_counter()
+    bodies = visible_bodies(app)
+    tick('visible_bodies', t0)
+    t0 = time.perf_counter()
+    ensure_targets(app, s)
+    tick('ensure_targets', t0)
+    T['bodies'] = [b.name for b in bodies]
+
+    vp = app.activeViewport
+    diameter = float(job.get('diameter', 5.0))
+    radius = diameter * MM * 0.5
+    # find screen points that hit something
+    hits = []
+    ray_times = []
+    W, H = vp.width, vp.height
+    for gy in range(1, 12):
+        for gx in range(1, 16):
+            pt = adsk.core.Point2D.create(W * gx / 16.0, H * gy / 12.0)
+            t0 = time.perf_counter()
+            o, d = ray_from_view(vp, pt, s)
+            h = hit_model(app, s, o, d)
+            ray_times.append((time.perf_counter() - t0) * 1000.0)
+            if h:
+                hits.append((pt.x, pt.y, h[1]))
+    T['ray+hit_ms'] = {'mean': round(sum(ray_times) / len(ray_times), 2),
+                       'worst': round(max(ray_times), 2), 'n': len(ray_times)}
+    if job.get('stroke_mm'):
+        q = vp.modelToViewSpace(adsk.core.Point3D.create(*[v * MM for v in job['stroke_mm'][0]]))
+        o, d = ray_from_view(vp, q, s)
+        h = hit_model(app, s, o, d)
+        if h:
+            hits.insert(0, (q.x, q.y, h[1]))
+    if not hits:
+        return {'timings': T, 'error': 'nothing under the viewport grid'}
+    want = job.get('body')
+    pick = None
+    for x, y, k in hits:
+        if want is None or s['targets'][k]['name'] == want:
+            pick = (x, y, k)
+            break
+    pick = pick or hits[len(hits) // 2]
+    x0, y0, key = pick
+    s['locked'] = key
+    T['stroke_body'] = s['targets'][key]['name']
+
+    T['mesh_cached_before'] = 'idx' in s['targets'][key] or (
+        (s.get('doc'), key) in (getattr(state(), 'meshes', None) or {}))
+    if job.get('cold'):
+        (getattr(state(), 'meshes', None) or {}).pop((s.get('doc'), key), None)
+        for k in [k for k in s['targets'][key] if k not in ('body', 'name', 'is_mesh')]:
+            del s['targets'][key][k]
+    t0 = time.perf_counter()
+    mesh_for(s, key)
+    tick('mesh_for', t0)
+    T['tri'] = s['targets'][key]['n_tri']
+    t0 = time.perf_counter()
+    grid_for(s, key)
+    tick('grid_build', t0)
+
+    dab_times, n_added = [], 0
+    stroke = job.get('stroke_mm')         # model points, projected like dev_stroke
+    pts2d = []
+    if stroke:
+        for xyz in stroke:
+            q = vp.modelToViewSpace(adsk.core.Point3D.create(*[v * MM for v in xyz]))
+            if q is not None:
+                pts2d.append(q)
+    else:
+        for i in range(int(job.get('dabs', 40))):
+            pts2d.append(adsk.core.Point2D.create(x0 + (i - 20) * 2.0, y0 + (i - 20) * 0.5))
+    for pt in pts2d:
+        t0 = time.perf_counter()
+        r = paint_at(app, s, pt, bool(job.get('through')), False, diameter, SCOPE_ONE, vp)
+        dab_times.append((time.perf_counter() - t0) * 1000.0)
+        n_added += sum(len(v) for v in r['added'].values())
+    T['dab_ms'] = {'mean': round(sum(dab_times) / len(dab_times), 2),
+                   'worst': round(max(dab_times), 2)}
+    hit_t, near_t, ncand = [], [], []
+    for pt in pts2d[:10]:
+        o, d = ray_from_view(vp, pt, s)
+        t0 = time.perf_counter()
+        h = hit_model(app, s, o, d, key)
+        hit_t.append((time.perf_counter() - t0) * 1000.0)
+        if h:
+            t0 = time.perf_counter()
+            got = triangles_near(s, key, h[0], radius)
+            near_t.append((time.perf_counter() - t0) * 1000.0)
+            ncand.append(len(got))
+    T['hit_model_ms'] = hit_t
+    T['triangles_near_ms'] = near_t
+    T['triangles_found'] = ncand
+    try:
+        T['radio_faces'] = s['targets'][key]['body'].faces.count
+    except Exception:
+        pass
+    T['samples'] = painted_count(s)
+    # samples whose normal faces away from the camera can only be on a far wall
+    _o, vd = ray_from_view(vp, pts2d[0], s)
+    back = 0
+    for k, marks in s['samples'].items():
+        for mk in marks:
+            sp = sample_position(s, k, mk)
+            if sp and sp[1][0] * vd.x + sp[1][1] * vd.y + sp[1][2] * vd.z > 0.0:
+                back += 1
+    T['samples_far_wall'] = back
+
+    t0 = time.perf_counter()
+    painted_geometry(s)
+    tick('painted_geometry', t0)
+    t0 = time.perf_counter()
+    run_fit(s)
+    tick('run_fit', t0)
+    T['fit_error'] = s.get('fit_error')
+    t0 = time.perf_counter()
+    report(s)
+    tick('report', t0)
+
+    cg = graphics_root(app)
+    g = cg.add()
+    try:
+        t0 = time.perf_counter()
+        _draw_painted(g, s)
+        tick('draw_full_overlay', t0)
+        if s.get('fit'):
+            t0 = time.perf_counter()
+            _draw_fit(g, s['fit'], s['kind'])
+            tick('draw_fit', t0)
+        t0 = time.perf_counter()
+        _touch_view(app)
+        tick('viewport_refresh', t0)
+    finally:
+        t0 = time.perf_counter()
+        g.deleteMe()
+        tick('delete_group', t0)
+    t0 = time.perf_counter()
+    clear_paint(s)
+    tick('clear_paint', t0)
+    return {'timings': T}
+
+
 DEV_COMMANDS = {
+    'profile': dev_profile,
     'ping': dev_ping,
     'env': dev_env,
     'ray': dev_ray,
