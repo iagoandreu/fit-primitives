@@ -38,7 +38,7 @@ Design workspace > **Solid** tab > **INSPECT** panel > **Fit Cylinder** and
    |---|---|---|---|
    | **Paint on** | The body I paint first | - | *The body I paint first*: the first body you touch is locked, and the rest of the patch stays on it however far you drag. *All visible bodies*: paint across several bodies. |
    | **Brush diameter** | 5 | mm | Brush size, in mm of model, so it does not change with zoom. The white ring on the surface is the brush. |
-   | **Paint through the part** | off | - | Off: a dab marks only the surface facing you (it will not reach the far wall of a tube). On: the dab is a sphere that marks everything inside it, far side included. |
+   | **Paint through the part** | off | - | Off: a dab marks only the surface facing you (it will not reach the far wall of a tube). On: the dab is a tube of the brush radius along your line of sight, so it marks every wall the brush covers, far side included, however thick the part. |
 
 3. Paint on the surface with the mouse:
 
@@ -140,9 +140,9 @@ for example as the axis of **Cylinder from Axis**.
 - The painted area is approximate (lattice cells overlap a little along shared
   triangle edges); the fit itself uses only the samples inside the brush.
 - With **Paint through the part** off, only triangles facing you are marked. On
-  (or with Shift held), a dab marks everything inside the brush sphere, so on a
-  thin part it marks both walls at once - check the patch before you trust the
-  fit.
+  (or with Shift held), a dab marks every wall along the line of sight inside the
+  brush radius, so on a tube it marks the near and far walls at once - check the
+  patch before you trust the fit.
 
 ## Install
 
@@ -179,8 +179,11 @@ furthest mark 2.003 mm from the centre and spans 3.34 mm of that 40 mm facet.
 
 **Paint through the part** off, a dab marks only the surface facing you: a triangle
 is taken only if its normal opposes the ray, which is what keeps the brush off the
-far wall of a tube. On, the dab is a plain sphere and goes straight through, marking
-the far side as well. Shift flips whichever way the checkbox is set, so either can be
+far wall of a tube. On, the dab is a tube of the brush radius along the view ray and
+goes straight through, marking the far side however far behind the near wall it is
+(a sphere would stop at one brush radius and miss the far wall of anything thicker
+than the brush). It uses the same lattice as surface mode, checked against a brute
+force over every triangle: identical marks. Shift flips whichever way the checkbox is set, so either can be
 the default and the other stays one key away.
 
 **Paint on** is either the first body you touch — the patch then stays on it however
@@ -207,6 +210,13 @@ group, forcing a full rebuild. The fit now runs once, when the button lifts.
 
 Net: **13.1 ms → 1.84 ms per mouse event**, with the fit taking ~70 ms once at the
 end of a stroke.
+
+**On a large scan the lattice was the bottleneck.** Sampling each triangle walked the
+whole brush disc instead of the triangle's own box: 150–950 ms per dab on a
+680k-triangle scan. It now walks only the triangle's box, the mesh arrays are built
+once per body and cached, and one fixed centroid grid serves every brush size:
+**~9 ms per dab, same marks bit for bit.** The dev bridge has a `profile` job
+that times every brush stage on the open document.
 
 Two related fixes: `mouseDrag` does not reliably carry the button in `args.button`,
 so gating on it silently dropped the whole drag and only the first click painted —
