@@ -236,20 +236,89 @@ def visible_bodies(app):
     return out
 
 
+class _Tri(object):
+    """Stand-in for a TriangleMesh: just what build_mesh and mesh_for read."""
+    def __init__(self, coords, idx):
+        self.nodeCoordinatesAsDouble = list(coords)
+        self.nodeIndices = list(idx)
+        self.triangleCount = len(self.nodeIndices) // 3
+
+
+def _readable(tm):
+    """Fusion can hand back a display mesh that fails its own validation
+    (InternalValidationError: aSimpleMesh) on the first property read."""
+    if tm is None:
+        return None
+    try:
+        return tm if tm.triangleCount > 0 else None
+    except Exception:
+        return None
+
+
+def _polygon_mesh_tris(body):
+    """Triangles of a mesh body read from its PolygonMesh (body.mesh), not the
+    display mesh: tris as they are, quads and n-gons fanned."""
+    pm = body.mesh
+    coords = pm.nodeCoordinatesAsDouble
+    idx = list(pm.triangleNodeIndices or [])
+    try:
+        q = pm.quadNodeIndices or []
+        for i in range(0, len(q) - 3, 4):
+            a, b, c, d = q[i:i + 4]
+            idx += [a, b, c, a, c, d]
+    except Exception:
+        pass
+    try:
+        poly, counts = pm.polygonNodeIndices or [], pm.polygonNodeCounts or []
+        at = 0
+        for n in counts:
+            p = poly[at:at + n]
+            at += n
+            for j in range(1, n - 1):
+                idx += [p[0], p[j], p[j + 1]]
+    except Exception:
+        pass
+    return _Tri(coords, idx) if idx else None
+
+
+def _calculated_tris(body):
+    """A fresh tessellation of a BRep body (not the cached display mesh)."""
+    calc = body.meshManager.createMeshCalculator()
+    calc.setQuality(adsk.fusion.TriangleMeshQualityOptions.NormalQualityTriangleMesh)
+    tm = calc.calculate()
+    return _Tri(tm.nodeCoordinatesAsDouble, tm.nodeIndices)
+
+
 def triangle_mesh(body):
-    """The display mesh of any body, mesh or BRep. None if it has none."""
+    """The display mesh of any body, mesh or BRep. None if it has none.
+
+    If the display mesh is unreadable, fall back to the body's own PolygonMesh
+    (mesh bodies) or a freshly calculated tessellation (BRep bodies).
+    """
+    is_mesh = _is_mesh_body(body) or isinstance(body, adsk.fusion.MeshBody)
+    tm = None
     try:
-        if isinstance(body, adsk.fusion.MeshBody) or body.objectType == adsk.fusion.MeshBody.classType():
-            return body.displayMesh
+        if is_mesh:
+            tm = _readable(body.displayMesh)
+        else:
+            meshes = body.meshManager.displayMeshes
+            if meshes and meshes.count:
+                tm = _readable(meshes.bestMesh)
     except Exception:
-        pass
+        tm = None
+    if tm is not None:
+        return tm
     try:
-        meshes = body.meshManager.displayMeshes
-        if meshes and meshes.count:
-            return meshes.bestMesh
+        tm = _readable(_polygon_mesh_tris(body) if is_mesh else _calculated_tris(body))
+        if tm is not None:
+            log('display mesh of %s unreadable; using %s (%d triangles)'
+                % (body.name, 'its polygon mesh' if is_mesh else 'a calculated mesh',
+                   tm.triangleCount))
+        return tm
     except Exception:
-        pass
-    return None
+        log('fallback mesh of %s failed:\n%s' % (getattr(body, 'name', '?'),
+                                                  traceback.format_exc()))
+        return None
 
 
 def build_mesh(body):
