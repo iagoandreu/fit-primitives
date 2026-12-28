@@ -308,9 +308,20 @@ def mesh_for(s, key):
     m = s['targets'][key]
     if 'idx' in m:
         return m
+    if m.get('bad'):
+        return None
     body = m['body']
     tm = triangle_mesh(body)
-    if tm is None or tm.triangleCount == 0:
+    try:
+        n_tri = tm.triangleCount if tm is not None else 0
+    except Exception:
+        # Fusion can hand back a display mesh that fails its own validation
+        # (InternalValidationError: aSimpleMesh). That body cannot be painted; skip
+        # it from now on instead of aborting every dab of every stroke on it.
+        log('mesh of %s is not readable; skipped' % m.get('name'))
+        m['bad'] = True
+        return None
+    if n_tri == 0:
         return None
     st = state()
     cache = getattr(st, 'meshes', None)
@@ -324,7 +335,12 @@ def mesh_for(s, key):
         cache.pop(ckey)
         cache[ckey] = hit                   # most recently used goes last
     else:
-        built = build_mesh(body)
+        try:
+            built = build_mesh(body)
+        except Exception:
+            log('mesh of %s could not be built; skipped' % m.get('name'))
+            m['bad'] = True
+            return None
         if built is None:
             return None
         cache.pop(ckey, None)
@@ -338,12 +354,17 @@ def mesh_for(s, key):
     return m
 
 
-def ensure_targets(app, s, only_body=None):
-    """List the bodies we are allowed to paint on. Cheap: no mesh is read here.
+def ensure_targets(app, s, only_body=None, max_age=0.0):
+    """List the bodies we are allowed to paint on. No mesh is read here.
 
     The table is dropped when the active document changes. Without that, bodies from
     a document that is no longer open stay in the target table and the brush can
     paint onto geometry that is not on screen.
+
+    max_age : skip the body walk if the last one is younger than this (seconds).
+              The walk costs several API calls per body and per occurrence - in an
+              assembly that is tens of ms, and the brush used to pay it on every
+              mouse event. The document check above it still runs every time.
     """
     try:
         doc = app.activeDocument.name
@@ -356,6 +377,13 @@ def ensure_targets(app, s, only_body=None):
         s['samples'] = {}
         s['frames'] = {}
         s['locked'] = None
+        s['scan_t'] = None
+    now = time.perf_counter()
+    last = s.get('scan_t')
+    if max_age > 0.0 and only_body is None and last is not None and now - last < max_age:
+        return s['targets']
+    if only_body is None:
+        s['scan_t'] = now
     for b in visible_bodies(app):
         k = body_key(b)
         if only_body is not None and k != only_body:
@@ -1010,7 +1038,7 @@ def paint_at(app, s, pt2d, through, erase, diameter_mm, scope, viewport=None):
               which never reached the far wall of anything thicker than the brush.)
     """
     vp = viewport or app.activeViewport
-    ensure_targets(app, s)
+    ensure_targets(app, s, max_age=1.0)
     if not s['targets']:
         return {'painted': 0, 'reason': 'nothing visible to paint on',
                 'added': {}, 'erased': False}
@@ -1036,6 +1064,10 @@ def paint_at(app, s, pt2d, through, erase, diameter_mm, scope, viewport=None):
     erased = False
     for k in keys:
         if k not in s['targets']:
+            continue
+        # With "All visible bodies", only bodies the brush can reach: building the
+        # mesh of every visible body on the first dab is seconds on an assembly.
+        if k != key and not _may_reach(s['targets'][k], point, axis, radius):
             continue
         if mesh_for(s, k) is None:
             continue
@@ -1070,6 +1102,28 @@ def paint_at(app, s, pt2d, through, erase, diameter_mm, scope, viewport=None):
     return {'painted': changed, 'total': painted_count(s), 'point': point,
             'body': s['targets'][key]['name'], 'ray_mode': s['ray_mode'],
             'added': added, 'erased': erased}
+
+
+def _may_reach(m, point, axis, radius):
+    """False only when the brush certainly misses this body. Conservative: the body
+    is taken as the sphere around its bounding box, and the brush as a sphere of
+    `radius` at `point` (or, with `axis`, the infinite tube along it)."""
+    sph = m.get('sphere')
+    if sph is None:
+        try:
+            bb = m['body'].boundingBox
+            lo, hi = bb.minPoint, bb.maxPoint
+            c = ((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5)
+            r = 0.5 * math.sqrt((hi.x - lo.x) ** 2 + (hi.y - lo.y) ** 2 + (hi.z - lo.z) ** 2)
+            sph = m['sphere'] = (c, r)
+        except Exception:
+            return True
+    c, r = sph
+    d = (c[0] - point[0], c[1] - point[1], c[2] - point[2])
+    if axis is not None:
+        a = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]
+        d = (d[0] - a * axis[0], d[1] - a * axis[1], d[2] - a * axis[2])
+    return d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= (r + radius) ** 2
 
 
 def painted_count(s):
@@ -1976,7 +2030,10 @@ def on_mouse(args, phase):
                     st.last_erase_draw = time.perf_counter()
             else:
                 draw_added(app, s, added.get('added'))
-            draw_cursor(app, s, _brush_ring(args.viewport, pt, s, opts['diameter']))
+            # the dab already found where the ray meets the model: reuse it rather
+            # than casting the same ray a second time for the ring
+            draw_cursor(app, s, _brush_ring(args.viewport, pt, s, opts['diameter'],
+                                            added.get('point')))
         elif phase == 'up':
             draw_added(app, s, None, force=True)   # flush the tail of the stroke
             run_fit(s)
@@ -1988,15 +2045,18 @@ def on_mouse(args, phase):
         log(traceback.format_exc())
 
 
-def _brush_ring(vp, pt2d, s, diameter_mm):
+def _brush_ring(vp, pt2d, s, diameter_mm, centre=None):
     """Where to draw the brush outline: on the model if the ray hits, otherwise
-    floating at the view plane so the size is still visible."""
+    floating at the view plane so the size is still visible. `centre`, when the
+    caller already has the hit point, skips the ray cast."""
     try:
         app = adsk.core.Application.get()
         origin, direction = ray_from_view(vp, pt2d, s)
+        radius = diameter_mm * MM * 0.5
+        if centre is not None:
+            return centre, (direction.x, direction.y, direction.z), radius
         hit = hit_model(app, s, origin, direction,
                         s['locked'] if s.get('locked') else None)
-        radius = diameter_mm * MM * 0.5
         if hit:
             centre = hit[0]
         else:
