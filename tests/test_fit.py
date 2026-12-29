@@ -391,12 +391,30 @@ def test_vertex_weights():
     check('degenerate triangle does not produce zero weights', min(lone) > 0.0)
 
 
+def test_mesh_centroid():
+    # a tetrahedron far from the origin: centroid = mean of its corners
+    pts = [(1005, 5, 5), (1009, 5, 5), (1005, 9, 5), (1005, 5, 9)]
+    flat = [float(c) for p in pts for c in p]
+    tris = [0, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2]
+    c, vol = F.mesh_centroid(flat, tris, True)
+    check('mesh centroid: closed volume', all(close(a, b, 1e-9) for a, b in
+                                              zip(c, (1006, 6, 6))), str(c))
+    check('mesh centroid: volume', close(vol, 64.0 / 6.0, 1e-9))
+    c, _ = F.mesh_centroid(flat, [i for t in range(0, 12, 3)
+                                  for i in (tris[t], tris[t + 2], tris[t + 1])], True)
+    check('mesh centroid: inside-out mesh agrees', close(c[0], 1006, 1e-9))
+    c, area = F.mesh_centroid([0., 0., 0., 2., 0., 0., 2., 2., 0., 0., 2., 0.],
+                              [0, 1, 2, 0, 2, 3], False)
+    check('mesh centroid: open mesh uses the area',
+          all(close(a, b, 1e-12) for a, b in zip(c, (1, 1, 0))) and close(area, 4, 1e-12))
+
+
 if __name__ == '__main__':
     for fn in (test_eigen, test_plane, test_plane_weights, test_cylinder_exact,
                test_cylinder_narrow_strip, test_axis_seed_conditioning,
                test_cylinder_noise, test_cylinder_seed_free,
                test_centroid_bias_claim, test_cylinder_rejects, test_circle,
-               test_vertex_weights):
+               test_vertex_weights, test_mesh_centroid):
         print('\n--- %s ---' % fn.__name__)
         fn()
     print('\n%d passed, %d failed' % (len(PASS), len(FAIL)))

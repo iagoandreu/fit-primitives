@@ -63,7 +63,24 @@ OUT_BOTH = 'Both'
 OUT_NONE = 'Nothing, just measure'
 OUTPUTS = [OUT_CONSTRUCTION, OUT_BODY, OUT_BOTH, OUT_NONE]
 
+METHOD_PAINT = 'Painted surface'
+METHOD_VIEW = 'Current view'
+METHODS = [METHOD_PAINT, METHOD_VIEW]
+
+ORIGIN_POINT = 'A point'
+ORIGIN_OBJECT = 'Centre of mass of an object'
+ORIGINS = [ORIGIN_POINT, ORIGIN_OBJECT]
+# Two lists rather than one: with points and bodies on offer at once, a click on a
+# mesh could mean either.
+ORIGIN_FILTERS = {
+    ORIGIN_POINT: ('Vertices', 'SketchPoints', 'ConstructionPoints', 'Faces',
+                   'MeshBodies'),
+    ORIGIN_OBJECT: ('SolidBodies', 'SurfaceBodies', 'MeshBodies', 'Occurrences'),
+}
+
 DEFAULTS = {
+    'method': METHOD_PAINT,     # Fit Plane only
+    'origin_kind': ORIGIN_POINT,
     'scope': SCOPE_ONE,
     'diameter': 5.0,            # mm, brush
     'through': False,
@@ -129,6 +146,8 @@ def new_session(app, kind):
         'frames': {},           # key -> {triangle: cached 2D lattice frame}
         'locked': None,         # body key, once scope is "first body"
         'grids': {},            # (key, cell_exp) -> grid
+        'method': METHOD_PAINT,
+        'origin': None,         # what the view plane goes through
         'fit': None,
         'fit_error': None,
         'ray_mode': None,       # 'perspective' or 'orthographic', decided by test
@@ -164,6 +183,9 @@ def load_settings(kind='cylinder'):
             continue            # 'output' is remembered per command, below
         if k == 'scope' and v not in SCOPES:
             continue            # a label from an older build; keep the default
+        if (k == 'method' and v not in METHODS) or (k == 'origin_kind'
+                                                    and v not in ORIGINS):
+            continue
         s[k] = v
     chosen = saved.get('output_%s' % kind)
     if chosen in OUTPUTS:
@@ -220,7 +242,8 @@ def visible_bodies(app):
             try:
                 if not b.isVisible:
                     continue
-                if b.attributes.itemByName(ATTR_GROUP, 'generated'):
+                # on the native body: a proxy does not show its attributes
+                if (b.nativeObject or b).attributes.itemByName(ATTR_GROUP, 'generated'):
                     continue            # geometry this tool made: not a paint target
                 out.append(b)
             except Exception:
@@ -1276,10 +1299,303 @@ def run_fit(s):
 
 
 # --------------------------------------------------------------------------- #
+# a plane parallel to the screen
+# --------------------------------------------------------------------------- #
+
+VIEW_POINT_CM = 2.0             # half side of the preview when a bare point is picked
+
+
+def view_mode(s):
+    return s is not None and s.get('method') == METHOD_VIEW
+
+
+def _centroid_of_body(body):
+    """(point, volume, mass, area) of one body, in assembly coordinates. A mesh has
+    no mass of its own (None); an open mesh or a surface has volume 0."""
+    if _is_mesh_body(body):
+        try:
+            closed = bool(body.isClosed)
+        except Exception:
+            closed = False
+        tm = triangle_mesh(body)
+        if tm is None:
+            raise fp_fit.FitError('%s has no readable mesh' % body.name)
+        c, size = fp_fit.mesh_centroid(tm.nodeCoordinatesAsDouble, tm.nodeIndices, closed)
+        return c, (size if closed else 0.0), None, (0.0 if closed else size)
+    if not body.isSolid:
+        tm = triangle_mesh(body)
+        if tm is None:
+            raise fp_fit.FitError('%s has no readable mesh' % body.name)
+        c, size = fp_fit.mesh_centroid(tm.nodeCoordinatesAsDouble, tm.nodeIndices, False)
+        return c, 0.0, None, size
+    # From the native body, moved by hand: that leaves no doubt about which
+    # coordinate system the answer is in when the body sits in a moved component.
+    ctx = body.assemblyContext
+    native = body.nativeObject if ctx else body
+    pp = native.getPhysicalProperties(
+        adsk.fusion.CalculationAccuracy.HighCalculationAccuracy)
+    p = pp.centerOfMass.copy()
+    if ctx:
+        p.transformBy(ctx.transform2)
+    return (p.x, p.y, p.z), pp.volume, pp.mass, 0.0
+
+
+def _occurrence_bodies(occ):
+    out = []
+    for coll in (occ.bRepBodies, occ.meshBodies):
+        out.extend(b for b in coll if b.isVisible)
+    for child in occ.childOccurrences:
+        if child.isVisible:
+            out.extend(_occurrence_bodies(child))
+    return out
+
+
+def object_centre(ent):
+    """Centre of mass of a body or component: (point, how it was worked out).
+
+    Several bodies are weighted by mass when all of them have one, by volume when
+    there are meshes among them, by area when nothing encloses a volume.
+    """
+    occ = adsk.fusion.Occurrence.cast(ent)
+    bodies = _occurrence_bodies(occ) if occ else [ent]
+    if not bodies:
+        raise fp_fit.FitError('%s has no visible bodies' % ent.name)
+    got = [_centroid_of_body(b) for b in bodies]
+    if all(g[2] for g in got):
+        weights, how = [g[2] for g in got], 'centre of mass'
+    elif any(g[1] > 0.0 for g in got):
+        weights, how = [g[1] for g in got], 'centre of volume'
+        if any(g[1] <= 0.0 for g in got):
+            how += ', open bodies ignored'
+    else:
+        weights, how = [g[3] for g in got], 'centre of the surface: it is not closed'
+    total = sum(weights)
+    return tuple(sum(w * g[0][i] for w, g in zip(weights, got)) / total
+                 for i in range(3)), how
+
+
+def resolve_origin(sel, origin_kind):
+    """What was picked -> {'point', 'name', 'how', 'half'} in assembly cm."""
+    ent = sel.entity
+    half = VIEW_POINT_CM
+
+    def half_of(e):
+        bb = e.boundingBox
+        return max(bb.minPoint.distanceTo(bb.maxPoint) * 0.5, 0.05)
+
+    if origin_kind == ORIGIN_OBJECT:
+        point, how = object_centre(ent)
+        return {'point': point, 'name': ent.name, 'how': how, 'half': half_of(ent)}
+
+    if adsk.fusion.BRepVertex.cast(ent):
+        p, name, how = ent.geometry, ent.body.name, 'vertex'
+        half = half_of(ent.body)
+    elif adsk.fusion.SketchPoint.cast(ent):
+        p, name, how = ent.worldGeometry, ent.parentSketch.name, 'sketch point'
+    elif adsk.fusion.ConstructionPoint.cast(ent):
+        p, name, how = ent.geometry, ent.name, 'construction point'
+    else:                               # a face or a mesh: the very spot clicked
+        face = adsk.fusion.BRepFace.cast(ent)
+        body = face.body if face else ent
+        p, name, how = sel.point, body.name, 'point on the surface'
+        half = half_of(body)
+        bb, tol = body.boundingBox, half * 0.01 + 0.01
+        if p is None or any(getattr(p, a) < getattr(bb.minPoint, a) - tol
+                            or getattr(p, a) > getattr(bb.maxPoint, a) + tol
+                            for a in 'xyz'):
+            raise fp_fit.FitError('click the point on the model, not in the browser')
+    return {'point': (p.x, p.y, p.z), 'name': name, 'how': how, 'half': half}
+
+
+def view_plane(camera, origin):
+    """The plane through `origin` parallel to the screen, shaped like a fit so that
+    everything downstream treats it as one. The normal points at the viewer, u to
+    the right of the screen, v up."""
+    e, t, up = camera.eye, camera.target, camera.upVector
+    n = fp_fit.unit((e.x - t.x, e.y - t.y, e.z - t.z))
+    u = fp_fit.unit(fp_fit.cross((up.x, up.y, up.z), n))
+    v = fp_fit.cross(n, u)
+    h = origin['half']
+    return {'kind': 'plane', 'view': True, 'origin': origin['point'], 'normal': n,
+            'u': u, 'v': v, 'u_min': -h, 'u_max': h, 'v_min': -h, 'v_max': h,
+            'rms': 0.0, 'max_dev': 0.0, 'points': 1}
+
+
+def update_view_fit(app, s, camera=None):
+    s['fit'] = None
+    if s.get('origin'):
+        s['fit'] = view_plane(camera or app.activeViewport.camera, s['origin'])
+    return s['fit']
+
+
+def _view_report(s):
+    head = ('<b>Plane parallel to the screen</b><br/>It is created with the view you '
+            'have when you press Create: you can keep orbiting after picking.')
+    if s.get('fit_error'):
+        return head + '<br/><br/><b>No origin:</b> %s' % _esc(s['fit_error'])
+    o = s.get('origin')
+    if not o:
+        return head + '<br/><br/><b>Pick the origin.</b>'
+    return head + '<br/><br/>Origin  %s (%s)<br/>%.3f, %.3f, %.3f mm' % (
+        (_esc(o['name']), _esc(o['how'])) + tuple(c * CM for c in o['point']))
+
+
+def _set_origin_filters(sel, origin_kind):
+    sel.clearSelectionFilter()
+    for f in ORIGIN_FILTERS[origin_kind]:
+        sel.addSelectionFilter(f)
+
+
+def _apply_method(inputs, s):
+    """Show the inputs of the chosen method only, and give the pick its focus."""
+    view = view_mode(s)
+    for cid in ('scope', 'diameter', 'through', 'clear', 'keep_paint'):
+        ci = inputs.itemById(cid)
+        if ci:
+            ci.isVisible = not view
+    for cid in ('origin_kind', 'origin'):
+        ci = inputs.itemById(cid)
+        if ci:
+            ci.isVisible = view
+            ci.isEnabled = view
+    sel = inputs.itemById('origin')
+    if sel:
+        try:
+            if not view and sel.selectionCount:
+                sel.clearSelection()
+            sel.hasFocus = view
+        except Exception:
+            pass
+
+
+def _read_origin(app, inputs, s):
+    s['origin'] = None
+    s['fit_error'] = None
+    sel = inputs.itemById('origin')
+    if sel and sel.selectionCount:
+        try:
+            s['origin'] = resolve_origin(
+                sel.selection(0),
+                _dropdown(inputs, 'origin_kind', ORIGINS, DEFAULTS['origin_kind']))
+        except fp_fit.FitError as exc:
+            s['fit_error'] = str(exc)
+        except Exception:
+            log(traceback.format_exc())
+            s['fit_error'] = short_error(traceback.format_exc())
+    update_view_fit(app, s)
+
+
+def _on_view_input(app, inputs, s, changed_id):
+    """Input changes that belong to the plane-from-the-view method. True if handled."""
+    if changed_id == 'method':
+        s['method'] = _dropdown(inputs, 'method', METHODS, DEFAULTS['method'])
+        s['stroke'] = False
+        _apply_method(inputs, s)
+        s['origin'] = None
+        s['fit_error'] = None
+        if view_mode(s):
+            s['fit'] = None
+        elif painted_count(s):
+            run_fit(s)
+        else:
+            s['fit'] = None
+    elif changed_id == 'origin_kind' and view_mode(s):
+        sel = inputs.itemById('origin')
+        sel.clearSelection()
+        _set_origin_filters(
+            sel, _dropdown(inputs, 'origin_kind', ORIGINS, DEFAULTS['origin_kind']))
+        sel.hasFocus = True
+        _read_origin(app, inputs, s)
+    elif changed_id == 'origin' and view_mode(s):
+        _read_origin(app, inputs, s)
+    else:
+        return False
+    _refresh_info(inputs, s)
+    return True
+
+
+class _CameraChanged(adsk.core.CameraEventHandler):
+    def notify(self, args):
+        on_camera(args)
+
+
+def on_camera(args):
+    """Keep the preview parallel to the screen while the user orbits."""
+    try:
+        s = session()
+        if not view_mode(s) or not s.get('origin'):
+            return
+        app = adsk.core.Application.get()
+        vp = args.viewport
+        update_view_fit(app, s, vp.camera if vp else None)
+        _place_view_ring(app, s)
+    except Exception:
+        log(traceback.format_exc())
+
+
+def _place_view_ring(app, s):
+    """The preview square. Built once and moved by its matrix, like the brush ring:
+    this runs on every camera event."""
+    f = s.get('fit')
+    if not f:
+        return
+    st = state()
+    o, u, v, n, h = f['origin'], f['u'], f['v'], f['normal'], f['u_max']
+    m = adsk.core.Matrix3D.create()
+    m.setWithArray([u[0] * h, v[0] * h, n[0] * h, o[0],
+                    u[1] * h, v[1] * h, n[1] * h, o[1],
+                    u[2] * h, v[2] * h, n[2] * h, o[2],
+                    0.0, 0.0, 0.0, 1.0])
+    ring = getattr(st, 'g_view', None)
+    try:
+        if ring:
+            ring.transform = m
+            return
+    except Exception:
+        pass                            # wiped by a dialog write: build it again
+    st.g_view = None
+    cg = graphics_root(app)
+    if cg is None:
+        return
+    # a square, and a cross marking the origin
+    c = 0.12
+    cgc = adsk.fusion.CustomGraphicsCoordinates.create(
+        [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+         -c, 0.0, 0.0, c, 0.0, 0.0, 0.0, -c, 0.0, 0.0, c, 0.0])
+    ring = _solid(cg.add().addLines(cgc, [0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 6, 7], False),
+                  FIT_COLOUR, 3)
+    ring.weight = 2.0
+    ring.transform = m
+    st.g_view = ring
+
+
+def _detach_camera(app):
+    """cameraChanged belongs to the APPLICATION, not to the command: unless it is
+    removed by hand it outlives the dialog."""
+    st = state()
+    h = getattr(st, 'camera_handler', None)
+    if h is not None:
+        try:
+            app.cameraChanged.remove(h)
+        except Exception:
+            pass
+    st.camera_handler = None
+
+
+def _attach_camera(app):
+    _detach_camera(app)
+    h = _CameraChanged()
+    app.cameraChanged.add(h)
+    state().camera_handler = h
+
+
+# --------------------------------------------------------------------------- #
 # what the dialog says
 # --------------------------------------------------------------------------- #
 
 def report(s):
+    if view_mode(s):
+        return _view_report(s)
     n = painted_count(s)
     if not n:
         return ('<b>Nothing painted yet.</b><br/>Drag the left mouse button across '
@@ -1390,8 +1706,11 @@ def draw_overlay(app, s):
     _kill(getattr(st, 'g_overlay', None))
     st.g_overlay = None
     g = cg.add()
-    _draw_painted(g, s)
-    if s.get('fit'):
+    if not view_mode(s):
+        _draw_painted(g, s)
+    if view_mode(s):
+        _place_view_ring(app, s)
+    elif s.get('fit'):
         _draw_fit(g, s['fit'], s['kind'])
     st.g_overlay = g
     st.last_draw = {'entities': g.count, 'groups': cg.count,
@@ -1522,6 +1841,7 @@ def redraw(app, s, brush=None):
         return
     st.g_overlay = None
     st.g_cursor = None
+    st.g_view = None
     draw_overlay(app, s)
     draw_cursor(app, s, brush)
 
@@ -1687,6 +2007,8 @@ def source_name(s):
 
 
 def output_name(s):
+    if view_mode(s):
+        return 'View_Plane_%s' % s['origin']['name']
     return 'Fit_%s_%s' % ('Cylinder' if s['kind'] == 'cylinder' else 'Plane',
                           source_name(s))
 
@@ -1749,6 +2071,65 @@ def glass_appearance(app, design):
     return ap
 
 
+def active_target(design):
+    """(component to create in, its occurrence): the ACTIVE component, as Fusion's own
+    commands do. The occurrence is None for the root."""
+    occ = design.activeOccurrence
+    return (occ.component, occ) if occ else (design.rootComponent, None)
+
+
+def fit_in_component(f, occ):
+    """The fit in the coordinates of the component of `occ`. Fits are worked out in
+    assembly coordinates, but a component's bodies take its own."""
+    if occ is None:
+        return f
+    m = occ.transform2
+    m.invert()
+    return transform_fit(f, m)
+
+
+def _construction_input_fix(comp):
+    """What to apply to component coordinates before setByPlane / setByLine.
+
+    Those two do NOT take component coordinates while a component is active, and the
+    rule is not simple: measured, one level down they take assembly coordinates, and
+    two levels down the parent's transform gets applied twice. So it is measured
+    rather than assumed: two probe planes show where the origin and the axes end up,
+    and the inverse of that is the correction. Call it inside the base feature edit.
+    """
+    zero = adsk.core.Point3D.create(0, 0, 0)
+    got = []
+    for n in ((0, 0, 1), (1, 0, 0)):
+        ip = comp.constructionPlanes.createInput()
+        ip.setByPlane(adsk.core.Plane.create(zero, adsk.core.Vector3D.create(*n)))
+        cp = comp.constructionPlanes.add(ip)
+        g = cp.geometry
+        got.append((g.origin, g.normal))
+        cp.deleteMe()
+    (o, z), (_o, x) = got
+    z.normalize()
+    x.normalize()
+    m = adsk.core.Matrix3D.create()
+    m.setWithCoordinateSystem(o, x, z.crossProduct(x), z)
+    m.invert()
+    return m
+
+
+def transform_fit(f, m):
+    f = dict(f)
+    for k in ('origin', 'axis_point', 'start', 'end'):
+        if k in f:
+            p = adsk.core.Point3D.create(*f[k])
+            p.transformBy(m)
+            f[k] = (p.x, p.y, p.z)
+    for k in ('normal', 'u', 'v', 'axis'):
+        if k in f:
+            d = adsk.core.Vector3D.create(*f[k])
+            d.transformBy(m)            # a vector ignores the translation
+            f[k] = (d.x, d.y, d.z)
+    return f
+
+
 def create_outputs(app, s, which):
     """Turn the fit into real geometry. Returns a list of human-readable lines.
 
@@ -1765,7 +2146,8 @@ def create_outputs(app, s, which):
     if not f or which == OUT_NONE:
         return []
     design = adsk.fusion.Design.cast(app.activeProduct)
-    root = design.rootComponent
+    comp, occ = active_target(design)
+    f = fit_in_component(f, occ)
     made = []
     want_body = which in (OUT_BODY, OUT_BOTH)
     want_constr = which in (OUT_CONSTRUCTION, OUT_BOTH)
@@ -1777,11 +2159,13 @@ def create_outputs(app, s, which):
         radius = chosen * 0.5
 
     if want_body:
-        body = _make_body(app, design, root, f, s['kind'], name, radius)
+        body = _make_body(app, design, comp, f, s['kind'], name, radius)
         if body:
             made.append('body "%s"' % body.name)
     if want_constr:
-        made.extend(_make_construction(app, design, root, f, s['kind'], name))
+        made.extend(_make_construction(app, design, comp, f, s['kind'], name, occ))
+    if made and occ:
+        made[-1] += ' in %s' % occ.name
     return made
 
 
@@ -1861,7 +2245,7 @@ def _make_body(app, design, root, f, kind, name, radius=None):
     return body
 
 
-def _make_construction(app, design, root, f, kind, name):
+def _make_construction(app, design, root, f, kind, name, occ=None):
     """Construction geometry only - no body, in either design type.
 
     In a parametric design setByPlane/setByLine are rejected at the top level but
@@ -1875,6 +2259,8 @@ def _make_construction(app, design, root, f, kind, name):
         base = root.features.baseFeatures.add()
         base.startEdit()
     try:
+        if occ is not None:
+            f = transform_fit(f, _construction_input_fix(root))
         if kind == 'cylinder':
             line = adsk.core.InfiniteLine3D.create(
                 adsk.core.Point3D.create(*f['axis_point']),
@@ -1922,7 +2308,7 @@ def _first_face(body, surface_type):
 # --------------------------------------------------------------------------- #
 
 def read_opts(inputs):
-    return {
+    opts = {
         'scope': _dropdown(inputs, 'scope', SCOPES, DEFAULTS['scope']),
         'diameter': inputs.itemById('diameter').value * CM,
         'through': inputs.itemById('through').value,
@@ -1931,6 +2317,11 @@ def read_opts(inputs):
         'diameter_out': (inputs.itemById('diameter_out').value
                          if inputs.itemById('diameter_out') else 0.0),
     }
+    if inputs.itemById('method'):       # Fit Plane only: Fit Cylinder must not save it
+        opts['method'] = _dropdown(inputs, 'method', METHODS, DEFAULTS['method'])
+        opts['origin_kind'] = _dropdown(inputs, 'origin_kind', ORIGINS,
+                                        DEFAULTS['origin_kind'])
+    return opts
 
 
 def _dropdown(inputs, cid, valid, fallback):
@@ -1952,6 +2343,23 @@ def on_created(app, cmd):
     cmd.setDialogInitialSize(400, 460)
     cmd.isExecutedWhenPreEmpted = False
     cmd.okButtonText = 'Create'
+
+    if kind == 'plane':
+        s['method'] = opts['method']
+        dd = inputs.addDropDownCommandInput(
+            'method', 'Plane from', adsk.core.DropDownStyles.TextListDropDownStyle)
+        for label in METHODS:
+            dd.listItems.add(label, label == opts['method'])
+        dd = inputs.addDropDownCommandInput(
+            'origin_kind', 'Origin', adsk.core.DropDownStyles.TextListDropDownStyle)
+        for label in ORIGINS:
+            dd.listItems.add(label, label == opts['origin_kind'])
+        sel = inputs.addSelectionInput(
+            'origin', 'Pick', 'Pick what the plane has to pass through')
+        # 0, not 1: a hidden input that demands a selection would keep Create greyed
+        # out in the painting method. on_validate does the asking.
+        sel.setSelectionLimits(0, 1)
+        _set_origin_filters(sel, opts['origin_kind'])
 
     dd = inputs.addDropDownCommandInput('scope', 'Paint on',
                                         adsk.core.DropDownStyles.TextListDropDownStyle)
@@ -1988,6 +2396,9 @@ def on_created(app, cmd):
                              True, '', opts['keep_paint'])
 
     _wire_mouse(app, cmd)
+    if kind == 'plane':
+        _apply_method(inputs, s)
+        _attach_camera(app)
     redraw(app, s)
 
 
@@ -1999,6 +2410,7 @@ def _wire_mouse(app, cmd):
     is looked up fresh, so the logic still updates.
     """
     st = state()
+    _detach_camera(app)         # one left by a command this one is replacing
     st.handlers = []
     # The handlers need the live Command to read the dialog, and args gives them no
     # route to it, so it is parked here. Without this every mouse event is a no-op.
@@ -2052,8 +2464,8 @@ def on_mouse(args, phase):
         st = state()
         st.mouse_seen[phase] = st.mouse_seen.get(phase, 0) + 1
         s = st.session
-        if s is None:
-            return
+        if s is None or view_mode(s):
+            return                      # the click belongs to the selection input
         cmd = getattr(st, 'command', None)
         inputs = cmd.commandInputs if cmd else None
         if inputs is None:
@@ -2195,7 +2607,9 @@ def on_input_changed(app, inputs, changed_id):
     s = session()
     if s is None:
         return
-    if changed_id == 'clear':
+    if _on_view_input(app, inputs, s, changed_id):
+        pass
+    elif changed_id == 'clear':
         btn = inputs.itemById('clear')
         if btn and btn.value:
             btn.value = False
@@ -2218,6 +2632,9 @@ def on_validate(inputs):
     s = session()
     if s is None:
         return False
+    if view_mode(s) and not s.get('origin') and not s.get('fit_error'):
+        # something selected before the command opened arrives without a change event
+        _read_origin(adsk.core.Application.get(), inputs, s)
     return bool(s.get('fit'))
 
 
@@ -2225,6 +2642,9 @@ def on_execute(app, ui, inputs):
     s = session()
     opts = read_opts(inputs)
     save_settings(opts, s['kind'] if s else 'cylinder')
+    if view_mode(s):
+        update_view_fit(app, s)         # the view as it is NOW, not when picking
+        opts['keep_paint'] = False      # nothing was painted
     if s is None or not s.get('fit'):
         return
     s['keep_paint'] = opts['keep_paint']
@@ -2235,7 +2655,7 @@ def on_execute(app, ui, inputs):
     # froze the whole application, heartbeat included, until someone clicked it. The
     # numbers were already on screen before OK and the new geometry is named in the
     # browser, so the summary goes to the TEXT COMMAND window instead.
-    summary = 'Fit %s: %s' % (s['kind'], ', '.join(made) if made else 'nothing created')
+    summary = '%s: %s' % ('View plane' if view_mode(s) else 'Fit %s' % s['kind'], ', '.join(made) if made else 'nothing created')
     log(summary)
     try:
         adsk.core.Application.log(summary)
@@ -2281,6 +2701,7 @@ def on_destroy(app, cmd=None):
         pass
     if not keep:
         clear_graphics(app)
+    _detach_camera(app)
     st.session = None
     st.handlers = []
     st.command = None
@@ -2310,7 +2731,8 @@ _TOOLTIPS = {
               'Drag the left mouse button to paint. Shift paints through the part, '
               'Ctrl erases. Reports the diameter, the axis and how far the surface '
               'actually deviates from the fitted cylinder.'),
-    CMD_PLANE: ('Fit a plane to a painted patch of surface.\n\n'
+    CMD_PLANE: ('Fit a plane to a painted patch of surface, or create one parallel '
+                'to the screen through a point or the centre of mass of an object.\n\n'
                 'Drag the left mouse button to paint. Shift paints through the part, '
                 'Ctrl erases. Reports the normal and how far the surface actually '
                 'deviates from the fitted plane.'),

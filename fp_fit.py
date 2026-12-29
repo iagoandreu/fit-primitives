@@ -232,6 +232,49 @@ def fit_plane(points, weights=None, hint_normal=None):
 # cylinder
 # --------------------------------------------------------------------------- #
 
+def mesh_centroid(coords, idx, closed):
+    """Centre of a triangle mesh: (point, size).
+
+    closed: the centre of the enclosed VOLUME, from signed tetrahedra. An open mesh
+    encloses nothing, so it gets the centre of its AREA instead. The tetrahedra are
+    taken from the first node, not from the world origin: a small part far from the
+    origin would otherwise lose its digits to cancellation.
+    """
+    if not idx:
+        raise FitError('the mesh has no triangles')
+    k = idx[0] * 3
+    ox, oy, oz = coords[k], coords[k + 1], coords[k + 2]
+    va = sa = 0.0
+    vx = vy = vz = sx = sy = sz = 0.0
+    for t in range(0, len(idx) - 2, 3):
+        i, j, k = idx[t] * 3, idx[t + 1] * 3, idx[t + 2] * 3
+        ax, ay, az = coords[i] - ox, coords[i + 1] - oy, coords[i + 2] - oz
+        bx, by, bz = coords[j] - ox, coords[j + 1] - oy, coords[j + 2] - oz
+        cx, cy, cz = coords[k] - ox, coords[k + 1] - oy, coords[k + 2] - oz
+        mx, my, mz = ax + bx + cx, ay + by + cy, az + bz + cz
+        if closed:
+            d = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz)
+                 + az * (bx * cy - by * cx))
+            va += d
+            vx += d * mx
+            vy += d * my
+            vz += d * mz
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        wx, wy, wz = cx - ax, cy - ay, cz - az
+        a = math.sqrt((uy * wz - uz * wy) ** 2 + (uz * wx - ux * wz) ** 2
+                      + (ux * wy - uy * wx) ** 2)
+        sa += a
+        sx += a * mx
+        sy += a * my
+        sz += a * mz
+    if closed and abs(va) > 1e-12:
+        return ((ox + vx / va / 4.0, oy + vy / va / 4.0, oz + vz / va / 4.0),
+                abs(va) / 6.0)
+    if sa <= 0.0:
+        raise FitError('the mesh has no area')
+    return (ox + sx / sa / 3.0, oy + sy / sa / 3.0, oz + sz / sa / 3.0), sa / 2.0
+
+
 def fit_circle_2d(pts):
     """Algebraic (Kasa) circle fit - the seed for the real one. Returns (cx, cy, r)."""
     n = len(pts)

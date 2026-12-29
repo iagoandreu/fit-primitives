@@ -144,6 +144,22 @@ for example as the axis of **Cylinder from Axis**.
   brush radius, so on a tube it marks the near and far walls at once - check the
   patch before you trust the fit.
 
+## A plane parallel to the screen
+
+In **Fit Plane**, set *Plane from* to **Current view**. Nothing is painted: pick an
+origin and the plane goes through it, parallel to the screen.
+
+- *A point*: a vertex, sketch point or construction point, or any spot you click on a
+  face or a mesh.
+- *Centre of mass of an object*: a solid, surface or mesh body, or a component. A mesh
+  that is not closed has no volume, so the centre of its surface is used, and the
+  dialog says so.
+
+The view used is the one on screen when you press **Create**, not when you pick, so
+you can keep orbiting; the green preview square follows. The normal points at you.
+
+Both commands create their geometry in the **active component**.
+
 ## Install
 
 1. Clone or copy this folder anywhere.
