@@ -409,12 +409,46 @@ def test_mesh_centroid():
           all(close(a, b, 1e-12) for a, b in zip(c, (1, 1, 0))) and close(area, 4, 1e-12))
 
 
+def test_plane_from_points():
+    p0, p1, p2 = (10.0, 2.0, 3.0), (14.0, 2.0, 3.0), (10.0, 7.0, 3.0)
+    f = F.plane_from_points(p0, p1, p2)
+    check('3 points: normal by the right-hand rule',
+          all(close(a, b, 1e-12) for a, b in zip(f['normal'], (0, 0, 1))))
+    check('3 points: u runs from P1 to P2',
+          all(close(a, b, 1e-12) for a, b in zip(f['u'], (1, 0, 0))))
+    check('3 points: origin is the centroid',
+          all(close(a, b, 1e-12) for a, b in zip(f['origin'], (34 / 3., 11 / 3., 3))))
+    check('3 points: every point lies on the plane',
+          all(close(F.dot(F.sub(p, f['origin']), f['normal']), 0, 1e-12)
+              for p in (p0, p1, p2)))
+    check('3 points: the patch covers the points',
+          all(f['u_min'] < F.dot(F.sub(p, f['origin']), f['u']) < f['u_max'] and
+              f['v_min'] < F.dot(F.sub(p, f['origin']), f['v']) < f['v_max']
+              for p in (p0, p1, p2)))
+    g = F.plane_from_points(p0, p2, p1)
+    check('3 points: swapping the order flips the normal',
+          close(F.dot(g['normal'], f['normal']), -1, 1e-12))
+    # tilted, tiny and far away: still exact
+    q = [(1000.001, 0, 0), (1000, 0.001, 0), (1000, 0, 0.001)]
+    h = F.plane_from_points(*q)
+    s = 1 / math.sqrt(3)
+    check('3 points: tiny tilted triangle far away',
+          all(close(a, s, 1e-6) for a in h['normal']))
+    for name, pts in (('collinear', ((0, 0, 0), (1, 1, 1), (3, 3, 3))),
+                      ('coincident', ((1, 2, 3), (1, 2, 3), (4, 5, 6)))):
+        try:
+            F.plane_from_points(*pts)
+            check('3 points: %s rejected' % name, False)
+        except F.FitError:
+            check('3 points: %s rejected' % name, True)
+
+
 if __name__ == '__main__':
     for fn in (test_eigen, test_plane, test_plane_weights, test_cylinder_exact,
                test_cylinder_narrow_strip, test_axis_seed_conditioning,
                test_cylinder_noise, test_cylinder_seed_free,
                test_centroid_bias_claim, test_cylinder_rejects, test_circle,
-               test_vertex_weights, test_mesh_centroid):
+               test_vertex_weights, test_mesh_centroid, test_plane_from_points):
         print('\n--- %s ---' % fn.__name__)
         fn()
     print('\n%d passed, %d failed' % (len(PASS), len(FAIL)))

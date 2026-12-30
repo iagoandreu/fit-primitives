@@ -65,7 +65,18 @@ OUTPUTS = [OUT_CONSTRUCTION, OUT_BODY, OUT_BOTH, OUT_NONE]
 
 METHOD_PAINT = 'Painted surface'
 METHOD_VIEW = 'Current view'
-METHODS = [METHOD_PAINT, METHOD_VIEW]
+METHOD_POINTS = 'Three points'
+METHODS = [METHOD_PAINT, METHOD_VIEW, METHOD_POINTS]
+
+# The coordinate system the triad moves the selected point in (three points method).
+SPACE_PLANE = 'Plane'
+SPACE_WORLD = 'World'
+SPACE_VIEW = 'Screen'
+SPACES = [SPACE_PLANE, SPACE_WORLD, SPACE_VIEW]
+# Fusion's own icons for these, from the Coordinate Space row of Edit Form. Loaded
+# from the running Fusion install, never copied into this repo (they are Autodesk's).
+SPACE_ICONS = {SPACE_PLANE: 'SelectionSpace', SPACE_WORLD: 'WorldSpace',
+               SPACE_VIEW: 'ViewSpace'}
 
 ORIGIN_POINT = 'A point'
 ORIGIN_OBJECT = 'Centre of mass of an object'
@@ -81,6 +92,7 @@ ORIGIN_FILTERS = {
 DEFAULTS = {
     'method': METHOD_PAINT,     # Fit Plane only
     'origin_kind': ORIGIN_POINT,
+    'space': SPACE_PLANE,       # Fit Plane, three points
     'scope': SCOPE_ONE,
     'diameter': 5.0,            # mm, brush
     'through': False,
@@ -106,6 +118,18 @@ PAINT_COLOUR = (255, 138, 0)
 ERASE_COLOUR = (120, 120, 120)
 FIT_COLOUR = (60, 200, 120)
 BRUSH_COLOUR = (255, 255, 255)
+
+# Picked points look like Polygon Trim's nodes: screen-facing disc meshes of a fixed
+# pixel size (a point image comes out blurred and octagonal on a 200 % display).
+# Radii are logical pixels; Fusion brightens custom-graphics colours on screen.
+NODE_BLUE = (0, 30, 132)
+NODE_WHITE = (255, 255, 255)
+NODE_PLAIN = ((5.5, NODE_BLUE), (3.5, NODE_WHITE))   # white disc, blue ring
+NODE_HOT = ((7.5, NODE_WHITE), (6.0, NODE_BLUE))     # bigger, blue, white ring
+DISC_N = 40
+PICK_PX = 10.0                  # how close to a point a click has to land
+CLICK_PX = 5.0                  # further than this between down and up is a drag
+TRIANGLE_COLOUR = (255, 200, 0)
 
 
 def log(msg):
@@ -148,6 +172,12 @@ def new_session(app, kind):
         'grids': {},            # (key, cell_exp) -> grid
         'method': METHOD_PAINT,
         'origin': None,         # what the view plane goes through
+        'points': [],           # three points method: up to 3 (x, y, z), root cm
+        'sel': None,            # index of the point the triad moves
+        'hot': None,            # index of the point under the cursor
+        'space': SPACE_PLANE,   # what the triad's axes follow
+        'down': None,           # (x, y) of the left-button press, to tell a click
+        'triad_moved': False,   # the triad changed since that press: not a click
         'fit': None,
         'fit_error': None,
         'ray_mode': None,       # 'perspective' or 'orthographic', decided by test
@@ -183,8 +213,9 @@ def load_settings(kind='cylinder'):
             continue            # 'output' is remembered per command, below
         if k == 'scope' and v not in SCOPES:
             continue            # a label from an older build; keep the default
-        if (k == 'method' and v not in METHODS) or (k == 'origin_kind'
-                                                    and v not in ORIGINS):
+        if ((k == 'method' and v not in METHODS)
+                or (k == 'origin_kind' and v not in ORIGINS)
+                or (k == 'space' and v not in SPACES)):
             continue
         s[k] = v
     chosen = saved.get('output_%s' % kind)
@@ -1449,10 +1480,16 @@ def _set_origin_filters(sel, origin_kind):
 def _apply_method(inputs, s):
     """Show the inputs of the chosen method only, and give the pick its focus."""
     view = view_mode(s)
+    pts = points_mode(s)
     for cid in ('scope', 'diameter', 'through', 'clear', 'keep_paint'):
         ci = inputs.itemById(cid)
         if ci:
-            ci.isVisible = not view
+            ci.isVisible = not (view or pts)
+    for cid in ('space', 'clear_points'):
+        ci = inputs.itemById(cid)
+        if ci:
+            ci.isVisible = pts
+    place_triad(inputs, s)              # hides it outside this method
     for cid in ('origin_kind', 'origin'):
         ci = inputs.itemById(cid)
         if ci:
@@ -1495,6 +1532,9 @@ def _on_view_input(app, inputs, s, changed_id):
         s['fit_error'] = None
         if view_mode(s):
             s['fit'] = None
+        elif points_mode(s):
+            update_points_fit(s)        # the points survive a trip to another method
+            place_triad(inputs, s)
         elif painted_count(s):
             run_fit(s)
         else:
@@ -1523,6 +1563,9 @@ def on_camera(args):
     """Keep the preview parallel to the screen while the user orbits."""
     try:
         s = session()
+        if points_mode(s):
+            _points_camera(s, args.viewport)
+            return
         if not view_mode(s) or not s.get('origin'):
             return
         app = adsk.core.Application.get()
@@ -1531,6 +1574,25 @@ def on_camera(args):
         _place_view_ring(app, s)
     except Exception:
         log(traceback.format_exc())
+
+
+SCREEN_TRIAD_S = 0.05           # re-aim a screen-space triad at most every 50 ms
+
+
+def _points_camera(s, vp):
+    """In screen space the triad's axes follow the camera while orbiting."""
+    if s.get('space') != SPACE_VIEW or s.get('sel') is None or s.get('down'):
+        return
+    now = time.perf_counter()
+    if now - s.get('last_triad', 0.0) < SCREEN_TRIAD_S:
+        return
+    s['last_triad'] = now
+    cmd = getattr(state(), 'command', None)
+    if cmd is None:
+        return
+    place_triad(cmd.commandInputs, s, vp.camera if vp else None)
+    # if that write wiped the graphics this rebuilds them; otherwise nothing moves
+    update_points_graphics(adsk.core.Application.get(), s)
 
 
 def _place_view_ring(app, s):
@@ -1590,12 +1652,452 @@ def _attach_camera(app):
 
 
 # --------------------------------------------------------------------------- #
+# a plane through three points the user moves around
+# --------------------------------------------------------------------------- #
+# Click on the model to drop a point (three in all), click a point to select it,
+# drag Fusion's own triad to move it. The triad's axes follow the plane, the world
+# or the screen. Nothing is created until Create: until then it is all graphics.
+
+def points_mode(s):
+    return s is not None and s.get('method') == METHOD_POINTS
+
+
+def update_points_fit(s):
+    s['fit'] = None
+    s['fit_error'] = None
+    if len(s['points']) == 3:
+        try:
+            s['fit'] = fp_fit.plane_from_points(*s['points'])
+        except fp_fit.FitError as exc:
+            s['fit_error'] = str(exc)
+    return s['fit']
+
+
+def _fusion_icon_dir(name):
+    """The folder of one of Fusion's Coordinate Space icons in the running install,
+    or '' if this build keeps them somewhere else. Found by walking up from the adsk
+    package: the layout differs between the Mac bundle and the Windows install."""
+    rel = os.path.join('Fusion', 'Fusion', 'UI', 'FusionUI', 'Resources', 'TSpline',
+                       'TSplineEdit', 'CoordinateSpace', name)
+    # adsk.core, not adsk: adsk is a namespace package (no __init__), __file__ None
+    try:
+        d = os.path.dirname(os.path.abspath(adsk.core.__file__))
+    except Exception:
+        return ''
+    for _ in range(8):
+        for mid in (os.path.join('Libraries', 'Applications'), 'Applications', ''):
+            p = os.path.join(d, mid, rel)
+            if os.path.isfile(os.path.join(p, '16x16.png')):
+                return p
+        d = os.path.dirname(d)
+    return ''
+
+
+def _add_space_input(inputs, chosen):
+    """A row of three icon buttons, like Edit Form's Coordinate Space. If Fusion's
+    icons cannot be found, a plain dropdown with the same id and labels."""
+    dirs = {k: _fusion_icon_dir(v) for k, v in SPACE_ICONS.items()}
+    if all(dirs.values()):
+        row = inputs.addButtonRowCommandInput('space', 'Move in', False)
+        for label in SPACES:
+            row.listItems.add(label, label == chosen, dirs[label])
+    else:
+        log('coordinate space icons not found; using a dropdown')
+        row = inputs.addDropDownCommandInput(
+            'space', 'Move in', adsk.core.DropDownStyles.TextListDropDownStyle)
+        for label in SPACES:
+            row.listItems.add(label, label == chosen)
+    row.tooltip = 'The axes the arrows move the selected point along.'
+    row.tooltipDescription = (
+        '<b>Plane</b>: the plane through the three points - in plane, or along '
+        'its normal to tilt it.<br/><b>World</b>: the X, Y, Z of the design.<br/>'
+        '<b>Screen</b>: right, up and towards you, as you look at it now.')
+    return row
+
+
+def _add_triad(inputs):
+    triad = inputs.addTriadCommandInput('triad', adsk.core.Matrix3D.create())
+    triad.hideAll()
+    for attr in ('isXTranslationVisible', 'isYTranslationVisible',
+                 'isZTranslationVisible', 'isXYPlaneTranslationVisible',
+                 'isXZPlaneTranslationVisible', 'isYZPlaneTranslationVisible',
+                 'isOriginTranslationVisible'):
+        try:
+            setattr(triad, attr, True)
+        except Exception:
+            log('triad: no %s' % attr)
+    triad.isVisible = False
+    return triad
+
+
+def _space_axes(s, camera=None):
+    """(x, y, z) unit axes for the triad in the chosen coordinate system."""
+    space = s.get('space')
+    if space == SPACE_VIEW:
+        cam = camera or adsk.core.Application.get().activeViewport.camera
+        e, t, up = cam.eye, cam.target, cam.upVector
+        z = fp_fit.unit((e.x - t.x, e.y - t.y, e.z - t.z))
+        x = fp_fit.unit(fp_fit.cross((up.x, up.y, up.z), z))
+        return x, fp_fit.cross(z, x), z
+    f = s.get('fit')
+    if space == SPACE_PLANE and f:
+        return f['u'], f['v'], f['normal']
+    # World - and Plane while there is no plane yet
+    return (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+
+
+def place_triad(inputs, s, camera=None):
+    """Put the triad on the selected point, axes per the chosen space. Writing it
+    wipes the custom graphics, like any input write: redraw after calling this."""
+    triad = inputs.itemById('triad')
+    if triad is None:
+        return
+    sel = s.get('sel')
+    if not points_mode(s) or sel is None or sel >= len(s['points']):
+        triad.isVisible = False
+        return
+    x, y, z = _space_axes(s, camera)
+    m = adsk.core.Matrix3D.create()
+    m.setWithCoordinateSystem(adsk.core.Point3D.create(*s['points'][sel]),
+                              adsk.core.Vector3D.create(*x),
+                              adsk.core.Vector3D.create(*y),
+                              adsk.core.Vector3D.create(*z))
+    triad.transform = m
+    triad.isVisible = True
+    triad.isEnabled = True
+
+
+def _on_triad(s, inputs):
+    """The user dragged the triad (or typed in its fields): move the point."""
+    s['triad_moved'] = True
+    sel = s.get('sel')
+    triad = inputs.itemById('triad')
+    if triad is None or sel is None or sel >= len(s['points']):
+        return
+    try:
+        if not triad.isValidExpressions:
+            return
+    except Exception:
+        pass
+    o = triad.transform.getAsCoordinateSystem()[0]
+    s['points'][sel] = (o.x, o.y, o.z)
+    update_points_fit(s)
+
+
+def screen_of(vp, p):
+    q = vp.modelToViewSpace(adsk.core.Point3D.create(*p))
+    return (q.x, q.y) if q is not None else None
+
+
+def pick_point(s, vp, pt2d):
+    """Index of the point under the cursor, or None."""
+    best = None
+    for i, p in enumerate(s['points']):
+        q = screen_of(vp, p)
+        if q is None:
+            continue
+        d = math.hypot(q[0] - pt2d.x, q[1] - pt2d.y)
+        if d <= PICK_PX and (best is None or d < best[0]):
+            best = (d, i)
+    return best[1] if best else None
+
+
+def first_hit(app, origin, direction):
+    """Nearest point where the ray meets any visible body, or None."""
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    best = None
+    try:
+        hits = adsk.core.ObjectCollection.create()
+        ents = design.rootComponent.findBRepUsingRay(
+            origin, direction, adsk.fusion.BRepEntityTypes.BRepFaceEntityType,
+            -1, True, hits)
+        for i in range(ents.count if ents else 0):
+            p = hits.item(i)
+            d = origin.distanceTo(p)
+            if best is None or d < best[0]:
+                best = (d, (p.x, p.y, p.z))
+    except Exception:
+        pass
+    for b in visible_bodies(app):
+        if not _is_mesh_body(b):
+            continue
+        try:
+            for p in b.calculateCollisionsWithRay(origin, direction):
+                d = origin.distanceTo(p)
+                if best is None or d < best[0]:
+                    best = (d, (p.x, p.y, p.z))
+                break
+        except Exception:
+            pass
+    return best[1] if best else None
+
+
+def point_at_click(app, s, vp, pt2d):
+    """Where a click drops a point: on the model under the cursor; off the model, on
+    a plane facing the screen through the points so far (or the view target)."""
+    origin, d = ray_from_view(vp, pt2d, s)
+    hit = first_hit(app, origin, d)
+    if hit:
+        return hit
+    cam = vp.camera
+    n = (cam.eye.x - cam.target.x, cam.eye.y - cam.target.y, cam.eye.z - cam.target.z)
+    if s['points']:
+        k = 1.0 / len(s['points'])
+        through = tuple(sum(p[i] for p in s['points']) * k for i in range(3))
+    else:
+        through = (cam.target.x, cam.target.y, cam.target.z)
+    o, dd = (origin.x, origin.y, origin.z), (d.x, d.y, d.z)
+    den = fp_fit.dot(dd, n)
+    if abs(den) < 1e-12:
+        return through
+    t = fp_fit.dot(fp_fit.sub(through, o), n) / den
+    return fp_fit.add(o, fp_fit.scale(dd, t))
+
+
+def points_mouse(app, s, inputs, args, phase):
+    """Click = place a point (while fewer than 3) or select one. A press that
+    becomes a drag - an orbit, or the triad - is not a click."""
+    vp, pt = args.viewport, args.viewportPosition
+    if phase == 'down':
+        left = bool(args.button & adsk.core.MouseButtons.LeftMouseButton)
+        s['down'] = (pt.x, pt.y) if left else None
+        s['triad_moved'] = False
+        return
+    if phase == 'up':
+        down, s['down'] = s.get('down'), None
+        if s.get('triad_moved'):
+            s['triad_moved'] = False
+            if s.get('space') == SPACE_PLANE:
+                place_triad(inputs, s)      # the plane tilted: re-aim the axes
+            _flush_points_info(app, s, inputs, force=True)
+            return
+        if down is None or math.hypot(pt.x - down[0], pt.y - down[1]) > CLICK_PX:
+            return
+        i = pick_point(s, vp, pt)
+        if i is None:
+            if len(s['points']) >= 3:
+                return
+            s['points'].append(point_at_click(app, s, vp, pt))
+            i = len(s['points']) - 1
+            update_points_fit(s)
+        s['sel'] = i
+        s['hot'] = i
+        place_triad(inputs, s)
+        _refresh_info(inputs, s)
+        redraw(app, s)
+        return
+    if phase == 'move' and s.get('down') is None:
+        if s.get('info_stale'):
+            # a move with no button down: the triad drag is over (also covers a
+            # drag whose mouseUp never reached us)
+            if s.get('space') == SPACE_PLANE:
+                place_triad(inputs, s)
+            _flush_points_info(app, s, inputs)
+            return
+        hot = pick_point(s, vp, pt)
+        if hot != s.get('hot'):
+            s['hot'] = hot
+            update_points_graphics(app, s)
+
+
+def _flush_points_info(app, s, inputs, force=False):
+    """Bring the report up to date after a triad drag, once, then redraw (the write
+    wiped the graphics)."""
+    if not (s.get('info_stale') or force):
+        return
+    s['info_stale'] = False
+    _refresh_info(inputs, s)
+    redraw(app, s)
+
+
+def delete_selected(app, s, inputs):
+    sel = s.get('sel')
+    if sel is None or sel >= len(s['points']):
+        return
+    del s['points'][sel]
+    s['sel'] = (len(s['points']) - 1) if s['points'] else None
+    s['hot'] = None
+    update_points_fit(s)
+    place_triad(inputs, s)
+    _refresh_info(inputs, s)
+    redraw(app, s)
+
+
+def _on_points_input(app, inputs, s, changed_id):
+    """Input changes that belong to the three points method. True if handled."""
+    if not points_mode(s):
+        return False
+    if changed_id == 'space':
+        s['space'] = _dropdown(inputs, 'space', SPACES, DEFAULTS['space'])
+        place_triad(inputs, s)
+    elif changed_id == 'clear_points':
+        btn = inputs.itemById('clear_points')
+        if not (btn and btn.value):
+            return True
+        btn.value = False
+        s['points'], s['sel'], s['hot'] = [], None, None
+        update_points_fit(s)
+        place_triad(inputs, s)
+    else:
+        return False
+    _refresh_info(inputs, s)
+    return True
+
+
+def _points_report(s):
+    head = ('<b>Plane through three points</b><br/>Click on the model to drop a '
+            'point. Click a point to select it and drag the arrows to move it. '
+            'Delete removes the selected point.')
+    pts = s['points']
+    lines = [head, '']
+    if len(pts) < 3:
+        lines.append('<b>%d of 3 points placed.</b>' % len(pts))
+    for i, p in enumerate(pts):
+        row = 'P%d  %.3f, %.3f, %.3f mm' % ((i + 1,) + tuple(c * CM for c in p))
+        lines.append('<b>%s</b>  (selected)' % row if i == s.get('sel') else row)
+    if s.get('fit_error'):
+        lines.append('<br/><b>No plane:</b> %s' % _esc(s['fit_error']))
+    elif s.get('fit'):
+        f = s['fit']
+        lines.append('<br/><b>Normal  %.5f, %.5f, %.5f</b>' % f['normal'])
+        lines.append('Through  %.3f, %.3f, %.3f mm'
+                     % tuple(v * CM for v in f['origin']))
+    return '<br/>'.join(lines)
+
+
+def _disc(g, centre, r_px, rgb, priority):
+    """A filled disc of r_px logical pixels at a model point, facing the screen."""
+    c = [0.0, 0.0, 0.0]
+    idx = []
+    for k in range(DISC_N):
+        a = 2.0 * math.pi * k / DISC_N
+        c += [r_px * math.cos(a), r_px * math.sin(a), 0.0]
+        idx += [0, 1 + k, 1 + (k + 1) % DISC_N]
+    m = g.addMesh(adsk.fusion.CustomGraphicsCoordinates.create(c), idx, [], [])
+    _solid(m, rgb, priority)
+    tr = adsk.core.Matrix3D.create()
+    tr.translation = adsk.core.Vector3D.create(centre[0], centre[1], centre[2])
+    m.transform = tr
+    m.billBoarding = adsk.fusion.CustomGraphicsBillBoard.create(None)
+    m.viewScale = adsk.fusion.CustomGraphicsViewScale.create(
+        1.0, adsk.core.Point3D.create(0.0, 0.0, 0.0))
+    return m
+
+
+PLANE_FILL_COLOUR = (68, 150, 71)
+PLANE_FILL_OPACITY = 0.35
+
+
+def _plane_corners(f):
+    """The preview patch's corners, 5 % past the fit's extents, as flat xyz."""
+    o, u, v = f['origin'], f['u'], f['v']
+    pu = (f['u_max'] - f['u_min']) * 0.05
+    pv = (f['v_max'] - f['v_min']) * 0.05
+    flat = []
+    for a, b in ((f['u_min'] - pu, f['v_min'] - pv), (f['u_max'] + pu, f['v_min'] - pv),
+                 (f['u_max'] + pu, f['v_max'] + pv), (f['u_min'] - pu, f['v_max'] + pv)):
+        flat.extend(fp_fit.add(o, fp_fit.add(fp_fit.scale(u, a), fp_fit.scale(v, b))))
+    return flat
+
+
+def _outline_coords(f):
+    """Corners + the normal's two ends: the outline entity's vertices."""
+    n_len = max(f['u_max'] - f['u_min'], f['v_max'] - f['v_min']) * 0.25
+    o = f['origin']
+    return _plane_corners(f) + list(o) + list(fp_fit.add(o, fp_fit.scale(f['normal'],
+                                                                           n_len)))
+
+
+def _cgc(flat):
+    return adsk.fusion.CustomGraphicsCoordinates.create(flat)
+
+
+def _at(p):
+    m = adsk.core.Matrix3D.create()
+    m.translation = adsk.core.Vector3D.create(p[0], p[1], p[2])
+    return m
+
+
+def _build_points(group, s):
+    """Create the three points method's graphics and return the handles that
+    update_points_graphics moves in place. Topology (how many points, whether there
+    is a plane, which point is big) is recorded: if it changes, this runs again."""
+    pts, f = s['points'], s.get('fit')
+    ents = {'group': group, 'n': len(pts), 'fit': bool(f),
+            'big': (s.get('sel'), s.get('hot')), 'fill': None, 'outline': None, 'tri': None, 'discs': []}
+    if f:
+        fill = group.addMesh(_cgc(_plane_corners(f)),
+                             [0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2], [], [])  # both faces
+        _solid(fill, PLANE_FILL_COLOUR, 1)
+        try:
+            fill.setOpacity(PLANE_FILL_OPACITY, True)
+        except Exception:
+            log('plane fill opacity: %s' % traceback.format_exc())
+        ents['fill'] = fill
+        ol = group.addLines(_cgc(_outline_coords(f)), [0, 1, 1, 2, 2, 3, 3, 0, 4, 5],
+                            False)
+        _solid(ol, FIT_COLOUR, 2)
+        ol.weight = 2.0
+        ents['outline'] = ol
+    if len(pts) >= 2:
+        idx = [0, 1] if len(pts) == 2 else [0, 1, 1, 2, 2, 0]
+        tri = group.addLines(_cgc([c for p in pts for c in p]), idx, False)
+        _solid(tri, TRIANGLE_COLOUR, 2)
+        tri.weight = 1.5
+        ents['tri'] = tri
+    big = {s.get('sel'), s.get('hot')}
+    for i, p in enumerate(pts):
+        style, pri = (NODE_HOT, 5) if i in big else (NODE_PLAIN, 3)
+        ents['discs'].append([_disc(group, p, r, rgb, pri + j)
+                              for j, (r, rgb) in enumerate(style)])
+    return ents
+
+
+def update_points_graphics(app, s):
+    """Move the existing graphics to the current points, without rebuilding them.
+    Rebuilding on every triad step is what flickered. Falls back to a rebuild when
+    the topology changed or Fusion wiped the group (an input write does that)."""
+    st = state()
+    ents = getattr(st, 'pts_ents', None)
+    pts, f = s['points'], s.get('fit')
+    ok = (ents is not None and ents['n'] == len(pts) and ents['fit'] == bool(f)
+          and ents['big'] == (s.get('sel'), s.get('hot')))
+    if ok:
+        try:
+            ok = bool(ents['group'].isValid) and all(
+                e.isValid for e in [ents['fill'], ents['outline'], ents['tri']]
+                + [d for ds in ents['discs'] for d in ds] if e is not None)
+        except Exception:
+            ok = False
+    if ok:
+        try:
+            if f:
+                ents['fill'].coordinates = _cgc(_plane_corners(f))
+                ents['outline'].coordinates = _cgc(_outline_coords(f))
+            if ents['tri'] is not None:
+                ents['tri'].coordinates = _cgc([c for p in pts for c in p])
+            for p, discs in zip(pts, ents['discs']):
+                for d in discs:
+                    d.transform = _at(p)
+            _touch_view(app)
+            return
+        except Exception:
+            pass                        # wiped: build again below
+    st.pts_rebuilds = getattr(st, 'pts_rebuilds', 0) + 1
+    if st.pts_rebuilds in (1, 10, 100, 1000):
+        log('points graphics rebuilt %d times this session' % st.pts_rebuilds)
+    draw_overlay(app, s)
+
+
+# --------------------------------------------------------------------------- #
 # what the dialog says
 # --------------------------------------------------------------------------- #
 
 def report(s):
     if view_mode(s):
         return _view_report(s)
+    if points_mode(s):
+        return _points_report(s)
     n = painted_count(s)
     if not n:
         return ('<b>Nothing painted yet.</b><br/>Drag the left mouse button across '
@@ -1703,16 +2205,26 @@ def draw_overlay(app, s):
     st = state()
     st.pending = {}
     t0 = time.perf_counter()
-    _kill(getattr(st, 'g_overlay', None))
+    # BUILD THE NEW GROUP BEFORE KILLING THE OLD ONE. Delete-then-add leaves frames
+    # with nothing drawn, which flickers when this runs on every triad step.
+    old = getattr(st, 'g_overlay', None)
     st.g_overlay = None
     g = cg.add()
-    if not view_mode(s):
-        _draw_painted(g, s)
-    if view_mode(s):
+    st.pts_ents = None
+    if points_mode(s):
+        try:
+            st.pts_ents = _build_points(g, s)
+        except Exception:
+            st.pts_ents = None
+            log('points: %s' % traceback.format_exc())
+    elif view_mode(s):
         _place_view_ring(app, s)
-    elif s.get('fit'):
-        _draw_fit(g, s['fit'], s['kind'])
+    else:
+        _draw_painted(g, s)
+        if s.get('fit'):
+            _draw_fit(g, s['fit'], s['kind'])
     st.g_overlay = g
+    _kill(old)
     st.last_draw = {'entities': g.count, 'groups': cg.count,
                     'painted': painted_count(s),
                     'ms': round((time.perf_counter() - t0) * 1000.0, 1)}
@@ -1842,6 +2354,7 @@ def redraw(app, s, brush=None):
     st.g_overlay = None
     st.g_cursor = None
     st.g_view = None
+    st.pts_ents = None
     draw_overlay(app, s)
     draw_cursor(app, s, brush)
 
@@ -2321,6 +2834,7 @@ def read_opts(inputs):
         opts['method'] = _dropdown(inputs, 'method', METHODS, DEFAULTS['method'])
         opts['origin_kind'] = _dropdown(inputs, 'origin_kind', ORIGINS,
                                         DEFAULTS['origin_kind'])
+        opts['space'] = _dropdown(inputs, 'space', SPACES, DEFAULTS['space'])
     return opts
 
 
@@ -2360,6 +2874,10 @@ def on_created(app, cmd):
         # out in the painting method. on_validate does the asking.
         sel.setSelectionLimits(0, 1)
         _set_origin_filters(sel, opts['origin_kind'])
+        s['space'] = opts['space']
+        _add_space_input(inputs, opts['space'])
+        _add_triad(inputs)
+        inputs.addBoolValueInput('clear_points', 'Clear the points', False, '', False)
 
     dd = inputs.addDropDownCommandInput('scope', 'Paint on',
                                         adsk.core.DropDownStyles.TextListDropDownStyle)
@@ -2426,6 +2944,10 @@ def _wire_mouse(app, cmd):
                            (_Destroy(), cmd.destroy)):
         event.add(handler)
         st.handlers.append(handler)
+    if KIND.get(_cmd_id(cmd)) == 'plane':      # Fit Cylinder keeps no preview cycle
+        h = _Preview()
+        cmd.executePreview.add(h)
+        st.handlers.append(h)
 
 
 class _MouseDown(adsk.core.MouseEventHandler):
@@ -2458,6 +2980,59 @@ class _Destroy(adsk.core.CommandEventHandler):
         on_destroy(adsk.core.Application.get(), args.command)
 
 
+class _Preview(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        on_preview(args)
+
+
+def _gfx_alive():
+    """Are the three points graphics still there? For the trace only."""
+    ents = getattr(state(), 'pts_ents', None)
+    if not ents:
+        return 'none'
+    try:
+        return 'valid' if ents['group'].isValid else 'invalid'
+    except Exception:
+        return 'error'
+
+
+def trace(what):
+    """Event trace for the three points method, while FP_TRACE is on in state."""
+    st = state()
+    if getattr(st, 'trace', False):
+        log('%.3f %s gfx=%s groups=%s' % (time.perf_counter() % 1000, what, _gfx_alive(),
+                                           _group_count()))
+
+
+def _group_count():
+    try:
+        return graphics_root(adsk.core.Application.get()).count
+    except Exception:
+        return '?'
+
+
+def on_preview(args):
+    """THE THREE POINTS GRAPHICS ARE DRAWN HERE. Fusion runs a preview cycle after
+    every input change - a triad step included - and throws away the custom graphics
+    made since the last one. Drawn from inputChanged they were wiped right after,
+    which was the flicker and the preview vanishing while standing still. Drawn
+    here, they are what the cycle leaves on screen."""
+    try:
+        s = session()
+        trace('preview')
+        if s is None:
+            return
+        if not points_mode(s):
+            redraw(adsk.core.Application.get(), s)   # whatever the cycle wiped
+            args.isValidResult = False
+            return
+        state().pts_ents = None
+        draw_overlay(adsk.core.Application.get(), s)
+        args.isValidResult = False      # a preview only: Create still runs execute
+    except Exception:
+        log(traceback.format_exc())
+
+
 def on_mouse(args, phase):
     """All five mouse events land here. Never allowed to raise into Fusion."""
     try:
@@ -2471,6 +3046,10 @@ def on_mouse(args, phase):
         if inputs is None:
             return
         app = adsk.core.Application.get()
+        if points_mode(s):
+            if args.viewportPosition is not None:
+                points_mouse(app, s, inputs, args, phase)
+            return
         opts = read_opts(inputs)
         mods = args.keyboardModifiers
         shift = bool(mods & adsk.core.KeyboardModifiers.ShiftKeyboardModifier)
@@ -2557,6 +3136,13 @@ def on_key(args):
             return
         inputs = cmd.commandInputs
         code = args.keyCode
+        s = session()
+        if points_mode(s):
+            K = adsk.core.KeyCodes
+            if code in [getattr(K, n) for n in ('DeleteKeyCode', 'BackspaceKeyCode')
+                        if hasattr(K, n)]:
+                delete_selected(adsk.core.Application.get(), s, inputs)
+            return
         left = getattr(adsk.core.KeyCodes, 'BracketLeftKeyCode', None)
         right = getattr(adsk.core.KeyCodes, 'BracketRightKeyCode', None)
         step = None
@@ -2607,7 +3193,18 @@ def on_input_changed(app, inputs, changed_id):
     s = session()
     if s is None:
         return
-    if _on_view_input(app, inputs, s, changed_id):
+    trace('input %s' % changed_id)
+    if changed_id == 'triad' and points_mode(s):
+        # NO DIALOG WRITE AND NO FULL REDRAW PER TRIAD STEP: a write wipes every
+        # graphics group, and wipe + rebuild is the flicker. The coordinates in the
+        # report catch up when the drag ends (_flush_points_info).
+        _on_triad(s, inputs)
+        s['info_stale'] = True
+        update_points_graphics(app, s)
+        return
+    if _on_points_input(app, inputs, s, changed_id):
+        pass
+    elif _on_view_input(app, inputs, s, changed_id):
         pass
     elif changed_id == 'clear':
         btn = inputs.itemById('clear')
@@ -2645,6 +3242,9 @@ def on_execute(app, ui, inputs):
     if view_mode(s):
         update_view_fit(app, s)         # the view as it is NOW, not when picking
         opts['keep_paint'] = False      # nothing was painted
+    if points_mode(s):
+        update_points_fit(s)
+        opts['keep_paint'] = False
     if s is None or not s.get('fit'):
         return
     s['keep_paint'] = opts['keep_paint']
@@ -2655,7 +3255,9 @@ def on_execute(app, ui, inputs):
     # froze the whole application, heartbeat included, until someone clicked it. The
     # numbers were already on screen before OK and the new geometry is named in the
     # browser, so the summary goes to the TEXT COMMAND window instead.
-    summary = '%s: %s' % ('View plane' if view_mode(s) else 'Fit %s' % s['kind'], ', '.join(made) if made else 'nothing created')
+    what = ('View plane' if view_mode(s) else
+            'Plane through 3 points' if points_mode(s) else 'Fit %s' % s['kind'])
+    summary = '%s: %s' % (what, ', '.join(made) if made else 'nothing created')
     log(summary)
     try:
         adsk.core.Application.log(summary)
@@ -2731,8 +3333,9 @@ _TOOLTIPS = {
               'Drag the left mouse button to paint. Shift paints through the part, '
               'Ctrl erases. Reports the diameter, the axis and how far the surface '
               'actually deviates from the fitted cylinder.'),
-    CMD_PLANE: ('Fit a plane to a painted patch of surface, or create one parallel '
-                'to the screen through a point or the centre of mass of an object.\n\n'
+    CMD_PLANE: ('Fit a plane to a painted patch of surface, create one parallel '
+                'to the screen through a point or the centre of mass of an object, '
+                'or through three points you move with the triad.\n\n'
                 'Drag the left mouse button to paint. Shift paints through the part, '
                 'Ctrl erases. Reports the normal and how far the surface actually '
                 'deviates from the fitted plane.'),
@@ -3523,6 +4126,40 @@ def dev_ok(app, job):
     return {'executed': True}
 
 
+def dev_points(app, job):
+    """Three points method, with the dialog already open by hand:
+    {"points": [[x, y, z] mm, ...], "sel": i, "space": "World", "delete": true}.
+    Every key is optional; returns the points, the plane and the triad's position."""
+    st = state()
+    s, cmd = st.session, getattr(st, 'command', None)
+    if s is None or cmd is None:
+        return {'error': 'no command open'}
+    if not points_mode(s):
+        return {'error': 'Plane from is not "%s"' % METHOD_POINTS}
+    inputs = cmd.commandInputs
+    if 'points' in job:
+        s['points'] = [tuple(c * MM for c in p) for p in job['points']][:3]
+        s['sel'] = len(s['points']) - 1 if s['points'] else None
+    if 'sel' in job:
+        s['sel'] = job['sel']
+    if 'space' in job and job['space'] in SPACES:
+        s['space'] = job['space']
+    if job.get('delete'):
+        delete_selected(app, s, inputs)
+    update_points_fit(s)
+    place_triad(inputs, s)
+    _refresh_info(inputs, s)
+    redraw(app, s)
+    out = {'points_mm': [[c * CM for c in p] for p in s['points']], 'sel': s['sel'],
+           'space': s['space'], 'fit': _fit_json(s), 'error': s.get('fit_error')}
+    triad = inputs.itemById('triad')
+    if triad is not None:
+        o, x, y, z = triad.transform.getAsCoordinateSystem()
+        out['triad'] = {'visible': triad.isVisible, 'origin_mm': [o.x * CM, o.y * CM,
+                        o.z * CM], 'x': [x.x, x.y, x.z], 'z': [z.x, z.y, z.z]}
+    return out
+
+
 def dev_clear(app, job):
     s = session()
     if s:
@@ -3782,6 +4419,7 @@ DEV_COMMANDS = {
     'set': dev_set,
     'ok': dev_ok,
     'clear': dev_clear,
+    'points': dev_points,
     'make_test': dev_make_test,
     'outputs': dev_outputs,
 }
