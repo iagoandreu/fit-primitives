@@ -17,8 +17,12 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ADDIN = os.path.join(os.environ['APPDATA'],
-                     r'Autodesk\Autodesk Fusion 360\API\AddIns\FitPrimitives')
+if os.environ.get('APPDATA'):
+    ADDIN = os.path.join(os.environ['APPDATA'],
+                         r'Autodesk\Autodesk Fusion 360\API\AddIns\FitPrimitives')
+else:                               # the Mac
+    ADDIN = os.path.expanduser('~/Library/Application Support/Autodesk/'
+                               'Autodesk Fusion 360/API/AddIns/FitPrimitives')
 IN = os.path.join(ADDIN, 'devjobs', 'inbox')
 OUT = os.path.join(ADDIN, 'devjobs', 'outbox')
 BEAT = os.path.join(ADDIN, 'devjobs', 'heartbeat.json')

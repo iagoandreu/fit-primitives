@@ -228,6 +228,38 @@ def fit_plane(points, weights=None, hint_normal=None):
     }
 
 
+PLANE_PAD = 0.25                # the preview patch reaches this far past the points
+
+
+def plane_from_points(p0, p1, p2):
+    """The exact plane through three points, shaped like a fit.
+
+    The normal follows the right-hand rule P1 -> P2 -> P3, so the order the points
+    were placed in decides which side it faces. u runs from P1 to P2, v completes
+    the frame in the plane, the origin is the centroid of the three.
+    """
+    a, b = sub(p1, p0), sub(p2, p0)
+    n = cross(a, b)
+    la, lb = length(a), length(b)
+    # Collinear RELATIVE to the size of the triangle, as in fit_plane: an absolute
+    # threshold would reject a small triangle and accept a long thin line.
+    if la <= 0.0 or lb <= 0.0 or length(n) <= 1e-9 * la * lb:
+        raise FitError('the three points are in a line - no plane is defined')
+    n = unit(n)
+    u = unit(a)
+    v = cross(n, u)
+    origin = scale(add(add(p0, p1), p2), 1.0 / 3.0)
+    us = [dot(sub(p, origin), u) for p in (p0, p1, p2)]
+    vs = [dot(sub(p, origin), v) for p in (p0, p1, p2)]
+    pad = max(max(us) - min(us), max(vs) - min(vs)) * PLANE_PAD
+    return {
+        'kind': 'plane', 'origin': origin, 'normal': n, 'u': u, 'v': v,
+        'u_min': min(us) - pad, 'u_max': max(us) + pad,
+        'v_min': min(vs) - pad, 'v_max': max(vs) + pad,
+        'rms': 0.0, 'max_dev': 0.0, 'points': 3,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # cylinder
 # --------------------------------------------------------------------------- #

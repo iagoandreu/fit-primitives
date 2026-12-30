@@ -158,6 +158,26 @@ origin and the plane goes through it, parallel to the screen.
 The view used is the one on screen when you press **Create**, not when you pick, so
 you can keep orbiting; the green preview square follows. The normal points at you.
 
+## A plane through three points
+
+In **Fit Plane**, set *Plane from* to **Three points**.
+
+1. Click on the model to drop a point; three in all. A click off the model drops it
+   at the depth of the points already placed (or of the view target).
+2. Click a point to select it (it grows). Drag Fusion's triad to move it: the arrows
+   move it along one axis, the squares in a plane, the centre handle freely.
+3. *Move in* sets the triad's axes, with the icons of Edit Form's Coordinate Space:
+   - **Plane**: the plane through the three points (u from P1 to P2, normal). Moving
+     in plane keeps the plane; along the normal tilts it.
+   - **World**: X, Y, Z of the design.
+   - **Screen**: right, up and towards you; it follows the camera while you orbit.
+4. **Delete** removes the selected point; *Clear the points* starts again.
+
+Until **Create** it is all preview, and you can orbit and zoom freely. The normal
+follows the order P1 → P2 → P3 (right-hand rule). The icons are loaded from the
+running Fusion install; if this build keeps them elsewhere, *Move in* becomes a
+dropdown with the same three choices.
+
 Both commands create their geometry in the **active component**.
 
 ## Install
